@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KeyLab</title>
+<link rel="icon" href="logo.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" class="defs" aria-hidden="true">
+  <symbol id="i-led" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v3M12 18.500v3M2.500 12h3M18.500 12h3M5.300 5.300l2.100 2.100M16.600 16.600l2.100 2.100M5.300 18.700l2.100-2.100M16.600 7.400l2.100-2.100"/></symbol>
+  <symbol id="i-kb" viewBox="0 0 24 24"><rect x="2.500" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8 5 4 9l4 4M4 9h10a5 5 0 0 1 0 10h-3"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="m16 5 4 4-4 4M20 9H10a5 5 0 0 0 0 10h3"/></symbol>
+</svg>
+
+<nav class="rail" aria-label="Trang">
+  <img class="mark" src="logo.svg" alt="KeyLab">
+  <button data-page="led"><svg aria-hidden="true"><use href="#i-led"/></svg>LED</button>
+  <button data-page="devices"><svg aria-hidden="true"><use href="#i-kb"/></svg>Thiết bị</button>
+</nav>
+
+<aside class="side">
+  <h1>KeyLab</h1>
+  <button class="devcard" id="devcard">
+    <span class="devthumb"><svg aria-hidden="true"><use href="#i-kb"/></svg><i id="devdot"></i></span>
+    <span class="devtext"><small id="devstate"></small><b id="devname"></b></span>
+  </button>
+  <h2>Cấu hình</h2>
+  <button class="nav" data-page="led"><svg aria-hidden="true"><use href="#i-led"/></svg>Đèn LED</button>
+  <div id="zones"></div>
+  <h2>Quản lý</h2>
+  <button class="nav" data-page="devices"><svg aria-hidden="true"><use href="#i-kb"/></svg>Bàn phím &amp; JSON</button>
+  <p class="proto" id="proto"></p>
+</aside>
+
+<main>
+  <header class="top">
+    <span class="badge"><svg aria-hidden="true"><use href="#i-kb"/></svg></span>
+    <div class="title"><b id="title"></b><small id="subtitle"></small></div>
+    <button class="battery" id="battery" title="Bấm để đọc lại pin" hidden>
+      <span class="cell" aria-hidden="true"><i id="batfill"></i></span>
+      <span><b id="batmain"></b><small id="batsub"></small></span>
+    </button>
+    <button class="icon" id="undo" title="Hoàn tác (Ctrl+Z)" aria-label="Hoàn tác"><svg aria-hidden="true"><use href="#i-undo"/></svg></button>
+    <button class="icon" id="redo" title="Làm lại (Ctrl+Y)" aria-label="Làm lại"><svg aria-hidden="true"><use href="#i-redo"/></svg></button>
+    <button class="primary" id="save">Lưu vào bàn phím</button>
+  </header>
+
+  <section id="page-led">
+    <div id="led-empty" class="empty"></div>
+    <div id="led-body">
+      <div class="modes">
+        <div id="modes" role="group" aria-label="Profile đèn"></div>
+      </div>
+      <div class="board-wrap"><div class="board" id="board" aria-hidden="true"></div></div>
+      <p class="caption" id="caption"></p>
+      <section class="keyedit" id="keyedit" aria-labelledby="keyedit-title" hidden>
+        <div class="keyhead">
+          <h2 id="keyedit-title">Màu từng phím</h2>
+          <span class="chip" id="keychip" aria-hidden="true" hidden></span>
+          <span class="note" id="keycount" role="status"></span>
+          <button class="ghost" id="keyall">Chọn tất cả</button>
+          <button class="ghost" id="keynone">Bỏ chọn</button>
+        </div>
+        <div class="keybody">
+          <div class="dots" id="keydots" role="group" aria-label="Màu có sẵn"></div>
+          <div class="keysliders" id="keysliders"></div>
+        </div>
+        <p class="warn" id="keynote" hidden>Firmware đang có trên bàn phím chưa hiện được màu riêng từng phím, nên đèn thật không đổi. Màu bạn chọn vẫn được giữ trong KeyLab trên máy tính này.</p>
+      </section>
+      <h2 class="pagehead">Đèn LED</h2>
+      <div class="cards" id="cards"></div>
+    </div>
+  </section>
+
+  <section id="page-devices">
+    <div class="cols">
+      <div>
+        <div class="listhead"><h2>Bàn phím đang cắm</h2><button class="ghost" id="rescan">Quét lại</button></div>
+        <div id="devices" class="list"></div>
+      </div>
+      <div>
+        <div class="listhead"><h2>File JSON</h2><button class="primary" id="import">Nạp file JSON</button></div>
+        <div id="import-errors" role="alert"></div>
+        <div id="defs" class="list"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="toasts" role="status" aria-live="polite"></div>
+<dialog id="confirm"><p id="confirm-text"></p><div class="row"><button class="ghost" id="confirm-no">Hủy</button><button class="primary" id="confirm-yes"></button></div></dialog>
+<script type="module" src="app.js"></script>
+</body>
+</html>
