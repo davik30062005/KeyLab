@@ -84,7 +84,12 @@ button.cap:hover { filter: brightness(1.15); z-index: 1; }
 button.cap[aria-pressed="true"] { z-index: 2; }
 .cap[aria-pressed="true"], .cap[aria-pressed="true"] i { box-shadow: 0 0 0 2px #fff, inset 0 0 0 2px #0b0c0d; }
 button.cap:focus-visible { z-index: 3; outline-offset: 3px; }
-.caption { text-align: center; color: var(--dim); font-size: 12px; margin: 10px 0 8px; }
+.strips { display: grid; grid-template-columns: auto auto; justify-content: center; align-items: center; gap: 6px 10px; margin-top: 10px; color: var(--dim); font-size: 12px; }
+.strips[hidden] { display: none; }
+.strip { display: flex; gap: 3px; }
+.strip i { width: 11px; height: 8px; border-radius: 2px; background: #08090a; }
+.captions { display: flex; justify-content: center; align-items: center; gap: 12px; margin: 10px 0 8px; }
+.caption { text-align: center; color: var(--dim); font-size: 12px; margin: 0; }
 
 .keyedit { display: grid; gap: 8px; max-width: 900px; margin: 0 auto 14px; padding: 10px 14px; background: var(--panel); border-radius: 8px; }
 .keyhead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }

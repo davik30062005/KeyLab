@@ -1,4 +1,4 @@
-// Draws the keyboard. It is an illustration: it never claims to mirror the running effect.
+// Draws the keyboard and the light of each key.
 // When keys have their own LED it is also where keys are picked; picking never changes a light.
 const PAD = 14;
 
@@ -16,7 +16,7 @@ const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], Arrow
 
 export function createBoard(el) {
   let keys = [], legends = [], box = null;
-  let caps = [], lit = [], mid = [], notify = null; // lit: which keys have an LED of their own
+  let caps = [], lit = [], mid = [], notify = null, pressed = null; // lit: which keys have an LED of their own
   let drag = null;
   const sel = new Set();
 
@@ -69,6 +69,8 @@ export function createBoard(el) {
   }
   const stop = () => { drag = null; };
   el.addEventListener("pointerdown", (e) => {
+    const at = caps.indexOf(e.target.closest?.(".cap"));
+    if (at >= 0 && e.button === 0) pressed?.(at);
     if (e.button !== 0 || !lit.some(Boolean)) return;
     drag = { x: e.clientX, y: e.clientY, fresh: !(e.ctrlKey || e.shiftKey || e.metaKey), seen: new Set() };
     touch(indexOf(e.target));
@@ -113,10 +115,10 @@ export function createBoard(el) {
   return {
     selected: sel, all, clear, layout,
     // leds: per key, null when the key has no LED. None at all = a plain picture.
-    set(newKeys, newLegends, leds, onSelect) {
+    set(newKeys, newLegends, leds, onSelect, onPress) {
       keys = newKeys; legends = newLegends || [];
       lit = keys.map((_, i) => Number.isInteger(leds?.[i]));
-      sel.clear(); drag = null; notify = onSelect;
+      sel.clear(); drag = null; notify = onSelect; pressed = onPress;
       const pts = keys.flatMap(corners);
       if (pts.length) {
         const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
@@ -161,14 +163,16 @@ export function createBoard(el) {
       setVar(el, "--legend", !off && area === "caps" && rgb && ink(rgb));
       setVar(el, "--glow", !off && area === "frame" && rgb && css(rgb));
     },
-    // Call after paint(). flat: r,g,b per key, or null when keys do not show colours of their own.
-    paintKeys(flat, off) {
-      if (flat) el.classList.toggle("off", !!off);
+    // Call after paint(). colors: per key [r, g, b], null = dark, undefined = no light of its own.
+    // No list at all: keys do not show colours of their own.
+    paintKeys(colors, off) {
+      if (colors) el.classList.toggle("off", !!off);
       caps.forEach((cap, i) => {
-        const rgb = flat && lit[i] ? flat.slice(3 * i, 3 * i + 3) : null;
-        const shown = rgb?.some(Boolean);
-        setVar(cap, "--cap", flat && (shown ? css(rgb) : rgb ? "#08090a" : "#2b2d33"));
-        setVar(cap, "--legend", flat && (shown ? ink(rgb) : "#c9cbd2"));
+        const rgb = colors?.[i], cap2 = colors && (rgb ? css(rgb) : rgb === null ? "#08090a" : "#2b2d33");
+        if (cap.shown === cap2) return;
+        cap.shown = cap2;
+        setVar(cap, "--cap", cap2);
+        setVar(cap, "--legend", colors && (rgb ? ink(rgb) : "#c9cbd2"));
       });
     },
   };

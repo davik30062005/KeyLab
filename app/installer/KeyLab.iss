@@ -14,7 +14,7 @@
 #ifndef MyAppId
   #define MyAppId "{BC86D721-F607-4243-B92E-6E044DBF750E}"
 #endif
-#define MyAppVersion "0.4.0"
+#define MyAppVersion "0.5.0"
 #define MyAppPublisher "KeyLab"
 #define MyAppExeName "KeyLab.exe"
 #define MyWindowClass "Tauri Window"

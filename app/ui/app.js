@@ -1,5 +1,6 @@
 import { visible } from "./expr.js";
 import { createBoard } from "./board.js";
+import { ABOUT, ABOUT_ZONE, RS8_POINTS, createMatrix, createZone, effectId, isReactive, shown, zoneId } from "./effects.js";
 
 const $ = (id) => document.getElementById(id);
 const invoke = (cmd, args) => {
@@ -217,7 +218,7 @@ function control(node, card) {
     };
   } else if (node.kind === "dropdown") {
     const sel = h("select", { onchange: () => change(node.key, [Number(sel.value)]) },
-      ...node.options.map((o) => h("option", { value: o.value, textContent: vi(o.label) })));
+      ...node.options.map((o) => h("option", { value: o.value, textContent: (card.area === "caps" && node === card.fx && ABOUT[effectId(o.label)]?.[0]) || vi(o.label) })));
     sel.setAttribute("aria-label", name);
     root.append(h("span", { className: "lab", textContent: label }), sel);
     update = () => {
@@ -305,7 +306,8 @@ function buildCards() {
   const own = S.live && S.cards.flatMap((c) => c.all).filter((n) => n.kind === "dropdown" && S.values[n.key])
     .flatMap((n) => n.options.map((o) => ({ key: n.key, value: o.value, label: o.label }))).find((o) => /^từng phím$/i.test(String(o.label).trim()));
   S.keysFx = own || null;
-  board.set(def.keys, S.session.legends, S.session.keyLeds, renderKeyEditor);
+  board.set(def.keys, S.session.legends, S.session.keyLeds, renderKeyEditor, tap);
+  buildSim();
 }
 
 const usable = (n) => S.values[n.key] && !S.session.unavailable.includes(n.key);
@@ -328,6 +330,9 @@ function paint() {
   }
   const card = S.active, { off, rgb } = card ? look(card) : { off: false, rgb: null };
   board.paint(card?.area ?? "caps", rgb, off);
+  $("play").hidden = !sim;
+  $("play").textContent = playing ? "Dừng hình" : "Chạy hình";
+  if (sim) { if (!playing) stepSim(1); paintSim(); return; }
   let text = "";
   if (card) {
     const where = card.area === "caps" ? "phím" : "viền hình";
@@ -336,7 +341,7 @@ function paint() {
   }
   if (keysMode()) {
     const caps = capsCard(), dark = !!caps && look(caps).off, colors = keyColors();
-    board.paintKeys(colors, dark);
+    board.paintKeys(ownColors(), dark);
     const own = dark ? "Đèn nền phím đang tắt nên hình chưa hiện màu từng phím."
       : !colors.some(Boolean) ? "Hình minh họa: mọi phím đang để màu đen (tắt)."
       : S.live ? "Hình minh họa màu riêng của từng phím, chưa tính độ sáng."
@@ -345,6 +350,130 @@ function paint() {
   } else board.paintKeys(null);
   $("caption").textContent = text;
 }
+
+/* ---------- the running effects ---------- */
+// The picture plays what the keyboard plays, from the same settings. Only the beat can differ: nothing tells when the keyboard's began.
+const TICK = 16; // ms between two pictures on the keyboard
+// The motion is the information here, so it runs even where Windows' own animations are off; the button stops it for good.
+let sim = null, playing = localStorage.getItem("still") !== "1", clock = 0, before = 0, tapped = 0, typed = -1e9;
+
+const optionLabel = (card) => card?.fx?.options.find((o) => o.value === valueOf(card.fx.key))?.label;
+function lightOf(card) {
+  const range = (re) => card.all.find((n) => n.kind === "range" && re.test(n.key) && usable(n));
+  const color = card.all.find((n) => n.kind === "color" && usable(n)), bright = range(/brightness/i), speed = range(/speed/i);
+  const [h, s] = color ? S.values[color.key] : [0, 255], full = bright?.max ?? 255;
+  return { h, s, v: bright ? valueOf(bright.key) : full, speed: speed ? valueOf(speed.key) : 128, full };
+}
+function buildSim() {
+  sim = null;
+  const keys = S.session.definition.keys, card = capsCard();
+  $("strips").hidden = !S.perKey;
+  $("strips").replaceChildren();
+  if (!card?.fx || !keys.length) return;
+  let leds, ledOf;
+  if (S.perKey) {
+    ledOf = S.session.keyLeds;
+    leds = RS8_POINTS.map(([x, y], led) => { const k = keys[ledOf.indexOf(led)]; return { x, y, row: k?.row ?? 99, col: k?.col ?? 99 }; });
+  } else { // unknown LED places: spread over the picture as QMK keyboards do
+    const mx = keys.map((k) => k.x + k.w / 2), my = keys.map((k) => k.y + k.h / 2), x0 = Math.min(...mx), y0 = Math.min(...my);
+    const w = Math.max(...mx) - x0 || 1, hh = Math.max(...my) - y0 || 1;
+    ledOf = keys.map((_, i) => i);
+    leds = keys.map((k, i) => ({ x: Math.round(((mx[i] - x0) / w) * 224), y: Math.round(((my[i] - y0) / hh) * 64), row: k.row, col: k.col }));
+  }
+  const zones = !S.perKey ? [] : S.cards.filter((c) => c.area === "frame" && c.fx).map((c) => {
+    const side = /audio/.test(c.fx.key), n = side ? 32 : 5; // the RS8 keeps its side lights under VIA's audio settings
+    const lamps = Array.from({ length: n }, () => h("i"));
+    $("strips").append(h("span", { textContent: c.title }), h("div", { className: "strip" }, ...lamps));
+    return { card: c, lamps, run: createZone(n, side) };
+  });
+  sim = { card, ledOf, zones, matrix: createMatrix(leds, S.perKey ? { count: 124, rows: 6, cols: 16 } : {}) };
+}
+function tap(i) {
+  const led = sim?.ledOf[i];
+  if (!Number.isInteger(led)) return;
+  typed = tapped = clock;
+  sim.matrix.hit(led);
+}
+// One picture of the keyboard, n ticks later.
+function stepSim(n) {
+  if (!sim) return;
+  const id = effectId(optionLabel(sim.card)), light = lightOf(sim.card);
+  for (let i = 0; i < n; i++) {
+    clock += TICK;
+    if (isReactive(id) && clock - tapped > 700 && clock - typed > 4000) { // nobody types: show what it would look like
+      const some = sim.ledOf.filter(Number.isInteger);
+      sim.matrix.hit(some[Math.floor(Math.random() * some.length)]);
+      tapped = clock;
+    }
+    if (id) sim.matrix.frame(id, light, clock); else sim.matrix.age(clock);
+    for (const z of sim.zones) z.run.frame(zoneId(optionLabel(z.card)), lightOf(z.card));
+  }
+}
+function ownColors() {
+  const colors = keyColors(), card = capsCard(), v = S.live && card ? lightOf(card) : null;
+  return S.session.definition.keys.map((_, i) => {
+    if (!Number.isInteger(S.session.keyLeds[i])) return undefined;
+    const c = colors.slice(3 * i, 3 * i + 3);
+    return v ? shown(...c.map((n) => (n * (1 + v.v)) >> 8), v.full) : c.some(Boolean) ? c : null;
+  });
+}
+function paintSim() {
+  const { card, matrix, ledOf, zones } = sim, id = effectId(optionLabel(card)), { off, rgb } = look(card), { full } = lightOf(card), own = keysMode();
+  board.paint("caps", off || own || id ? null : rgb, off);
+  if (own) board.paintKeys(ownColors(), off);
+  else if (off || !id) board.paintKeys(null);
+  else board.paintKeys(ledOf.map((l) => (Number.isInteger(l) ? shown(matrix.out[3 * l], matrix.out[3 * l + 1], matrix.out[3 * l + 2], full) : undefined)));
+  for (const z of zones) {
+    const o = z.run.out, max = lightOf(z.card).full, dark = look(z.card).off;
+    z.lamps.forEach((lamp, i) => {
+      const c = dark ? null : shown(o[3 * i], o[3 * i + 1], o[3 * i + 2], max), v = c ? `rgb(${c.join(" ")})` : "#08090a";
+      if (lamp.shown !== v) lamp.style.background = lamp.shown = v;
+    });
+  }
+  if (!S.perKey && S.active?.area === "frame") { const l = look(S.active); board.paint("frame", l.rgb, l.off); }
+  const text = simText(id, off, own);
+  if ($("caption").textContent !== text) $("caption").textContent = text;
+}
+function simText(id, off, own) {
+  const a = S.active;
+  if (a?.area === "frame") {
+    const l = look(a), about = ABOUT_ZONE[zoneId(optionLabel(a))];
+    if (S.perKey && about) return `${a.title}: ${l.off ? "Đang tắt." : about}`;
+    return l.off ? `${a.title}: Đang tắt.` : l.rgb ? `${a.title}: viền hình tô theo màu đã chọn, không diễn lại hiệu ứng.` : `${a.title}: hiệu ứng này không dùng màu đã chọn.`;
+  }
+  const title = sim.card.title;
+  if (own) {
+    return off ? `${title}: Đang tắt nên hình chưa hiện màu từng phím.` : !keyColors().some(Boolean) ? `${title}: Mọi phím đang để màu đen (tắt).`
+      : S.live ? `${title}: Mỗi phím một màu riêng, đứng yên.` : "Hình minh họa màu bạn đã chọn, bàn phím chưa hiện được các màu này.";
+  }
+  if (off) return `${title}: Đang tắt.`;
+  if (!id) return `${title}: KeyLab chưa biết hiệu ứng này nên hình chỉ tô màu đã chọn.`;
+  const [name, what] = ABOUT[id];
+  return `${name}: ${what}${isReactive(id) ? " Hình đang tự gõ thử, hãy gõ phím hoặc bấm vào hình để xem." : ""}`;
+}
+function animate(now) {
+  requestAnimationFrame(animate);
+  if (now - before < 2 * TICK - 2) return;
+  const n = Math.min(6, Math.round((now - before) / TICK));
+  before = now;
+  if (!sim || !playing || S.page !== "led") return;
+  stepSim(n);
+  paintSim();
+}
+requestAnimationFrame(animate);
+$("play").onclick = () => { playing = !playing; localStorage.setItem("still", playing ? "0" : "1"); refresh(); };
+
+// Typing while this window is open plays on the picture too.
+const CODES = { Escape: "Esc", Backspace: "Bksp", Tab: "Tab", Enter: "Enter", CapsLock: "Caps", Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]", Backslash: "\\",
+  Semicolon: ";", Quote: "'", Backquote: "`", Comma: ",", Period: ".", Slash: "/", PrintScreen: "PrtSc", ScrollLock: "ScrLk", Pause: "Pause", Insert: "Ins", Home: "Home",
+  PageUp: "PgUp", Delete: "Del", End: "End", PageDown: "PgDn", ArrowRight: "→", ArrowLeft: "←", ArrowDown: "↓", ArrowUp: "↑", ContextMenu: "Menu" };
+document.addEventListener("keyup", (e) => {
+  if (!sim) return;
+  const code = e.code ?? "", keys = S.session.definition.keys, names = S.session.legends;
+  if (code === "Space") { tap(keys.findIndex((k) => k.w >= 4)); return; }
+  const name = CODES[code] ?? code.match(/^(?:Key|Digit)(.)$/)?.[1] ?? code.match(/^F\d+$/)?.[0] ?? { Control: "Ctrl", Shift: "Shift", Alt: "Alt", Meta: "Win" }[code.replace(/(Left|Right)$/, "")];
+  if (name) tap(code.endsWith("Right") && !code.startsWith("Arrow") ? names.lastIndexOf(name) : names.indexOf(name));
+});
 
 /* ---------- one colour per key ---------- */
 const capsCard = () => S.cards.find((c) => c.area === "caps" && c.fx) || S.cards.find((c) => c.area === "caps");
@@ -576,6 +705,7 @@ function renderBattery() {
 function reset() {
   pending.clear();
   Object.assign(S, { session: null, values: {}, saved: {}, confirmed: {}, undo: [], redo: [], lastEffect: {}, cards: [], active: null, battery: null, store: null, perKey: false, live: false, keysFx: null });
+  sim = null;
   $("cards").replaceChildren(); $("zones").replaceChildren();
 }
 async function leaveOk() {
@@ -591,7 +721,8 @@ async function open(cmd, args, quiet, sure) {
     S.session = s; S.lost = false;
     S.perKey = !!s.keyLeds?.some(Number.isInteger); S.live = S.perKey && !!s.values[PK];
     S.values = { ...s.values }; S.saved = { ...s.values };
-    for (const k of s.unsaved ?? []) if (S.saved[k]) S.saved[k] = null; // edits from before a lost connection S.confirmed = { ...s.values };
+    for (const k of s.unsaved ?? []) if (S.saved[k]) S.saved[k] = null; // edits from before a lost connection
+    S.confirmed = { ...s.values };
     buildCards();
     S.page = "led"; S.busy = false;
     refresh(); // records each zone's last effect

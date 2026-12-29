@@ -17,6 +17,7 @@
   addEventListener("unhandledrejection", (e) => errors.push("unhandled rejection: " + (e.reason?.stack || e.reason)));
 
   // ---- pointer capture for the tests' synthetic pointer (browsers refuse to capture a pointer that is not real)
+  window.requestAnimationFrame = (f) => setTimeout(() => f(performance.now()), 16); // a hidden test page gets no frames
   const FAKE = 7777, P = Element.prototype;
   window.__captured = null;
   const { setPointerCapture: set, releasePointerCapture: release, hasPointerCapture: has } = P;

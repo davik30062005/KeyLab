@@ -412,6 +412,46 @@ const TESTS = [
     t.ok("cable out: back to 2.4G", await soon(() => a.calls("connect").length === 3 && a.calls("connect").at(-1).args.deviceId === "mock-dongle", 8000));
   }],
 
+  ["effects match the firmware", "live", async (a, t) => {
+    const { compare } = await import("./effects.js"), r = await compare();
+    t.ok("every effect was compared", r.checked >= 220, String(r.checked));
+    t.same("same picture as the C originals", r.wrong, []);
+    const { ABOUT, effectId } = await import("/ui/effects.js"), def = await fetch("/def.json").then((x) => x.json());
+    const find = (n) => n.flatMap((x) => [x, ...find(x.children ?? [])]), fx = find(def.menus).find((n) => n.key === EFFECT);
+    t.same("the RS8's effects are all known", fx.options.filter((o) => o.value && !ABOUT[effectId(o.label)]).map((o) => o.label), []);
+  }],
+
+  ["picture plays the effect", "live", async (a, t) => {
+    const el = (id) => a.d.getElementById(id), all = () => a.caps.map((_, i) => a.look(i)).join(), select = () => a.d.querySelectorAll(".card select")[1];
+    const pick = async (v) => { const s = [...a.d.querySelectorAll(".card select")].find((x) => x.options.length > 20); s.value = v; s.dispatchEvent(new a.w.Event("change")); await a.quiet(); await sleep(150); };
+    const moves = async () => { const x = all(); await sleep(250); return x !== all(); };
+    await pick(13);
+    t.ok("rainbow moves", await moves());
+    t.ok("keys differ in colour", a.look(17) !== a.look(29));
+    t.ok("says what it is", /cầu vồng chạy ngang/i.test(el("caption").textContent), el("caption").textContent);
+    await pick(1);
+    t.ok("one colour stands still", !(await moves()) && a.look(17) === a.look(29));
+    await pick(41);
+    await a.press(a.caps[40]);
+    await sleep(120);
+    t.ok("a pressed key lights up", a.look(40) !== a.look(76));
+    t.ok("logo and side lights are shown", a.d.querySelectorAll(".strip").length === 2 && a.d.querySelectorAll(".strip i").length === 37);
+    await pick(13);
+    await a.press(el("play"));
+    t.ok("can be paused", !(await moves()));
+    await a.press(el("play"));
+    t.ok("and goes on", await moves());
+    await pick(0);
+    t.ok("off is off", el("board").classList.contains("off") && !(await moves()));
+  }],
+
+  ["first write rejected", "live", async (a, t) => {
+    const s = [...a.d.querySelectorAll(".card select")].find((x) => x.options.length > 20), old = s.value;
+    a.w.__failNext = { key: EFFECT, message: "Lỗi thử nghiệm." };
+    s.value = "20"; s.dispatchEvent(new a.w.Event("change"));
+    t.ok("goes back to the keyboard's effect", await soon(() => s.value === old && a.calls("set_value").at(-1)?.ok === false));
+  }],
+
   ["Lights over Bluetooth", "airbt", async (a, t) => {
     const el = (id) => a.d.getElementById(id), last = () => a.calls("connect").at(-1)?.args.deviceId;
     t.ok("connects over Bluetooth, not the receiver", await soon(() => last() === "bluetooth" && a.calls("connect").length === 1, 4000));

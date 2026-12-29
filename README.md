@@ -2,7 +2,7 @@
 
 KeyLab là ứng dụng Windows (Tauri 2 + Rust, giao diện HTML/JS thuần) để điều chỉnh bàn phím Riccks RS8 V2.
 
-Phiên bản hiện tại: **0.4.0**. File cài đặt: `KeyLab-Setup-0.4.0.exe`.
+Phiên bản hiện tại: **0.5.0**. File cài đặt: `KeyLab-Setup-0.5.0.exe`.
 
 ## Tính năng
 
@@ -12,6 +12,7 @@ Phiên bản hiện tại: **0.4.0**. File cài đặt: `KeyLab-Setup-0.4.0.exe`
 - Xem phần trăm pin khi cắm cáp USB (cần firmware tùy chỉnh của tác giả).
 - Nạp nhiều file cấu hình JSON kiểu VIA.
 - Tô màu từng phím, khi bàn phím đang chạy firmware KeyLab.
+- Hình bàn phím chạy đúng hiệu ứng đang chọn, tính theo cùng công thức với firmware (QMK), kèm tên và mô tả tiếng Việt. Có cả đèn logo và đèn viền của RS8.
 
 ## Đổi đèn khi không cắm cáp
 
@@ -45,7 +46,7 @@ Khi dùng không dây, có thể đổi đèn trực tiếp trên bàn phím b�
 
 ## Cài đặt
 
-1. Tải `KeyLab-Setup-0.4.0.exe` từ mục Releases.
+1. Tải `KeyLab-Setup-0.5.0.exe` từ mục Releases.
 2. Chạy file cài đặt. Nếu máy đã có KeyLab, nó được cập nhật tại chỗ và giữ nguyên profile đèn. Cài đặt theo từng người dùng, không cần quyền quản trị.
 3. Trình cài đặt chưa được ký số, nên Windows SmartScreen có thể hiện cảnh báo. Chọn "More info" rồi "Run anyway" nếu bạn tin tưởng nguồn tải.
 4. Yêu cầu Windows 10/11 và Microsoft Edge WebView2 Runtime (thường đã có sẵn).
@@ -69,3 +70,7 @@ ISCC.exe /DMyAppExe=<đường dẫn tới KeyLab.exe> app\installer\KeyLab.iss
 ```
 
 File cài đặt được tạo ra ở thư mục gốc của repo.
+
+## Giấy phép
+
+KeyLab là phần mềm nguồn mở theo giấy phép GNU GPL phiên bản 2 hoặc mới hơn (GPL-2.0-or-later), xem file `LICENSE`. Công thức hiệu ứng đèn được chuyển từ QMK Firmware; nguồn và giấy phép của phần này nằm trong `THIRD-PARTY.md`. `app/data/rs8.json` là file của nhà sản xuất bàn phím và không thuộc giấy phép này.
