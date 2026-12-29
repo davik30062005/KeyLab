@@ -31,6 +31,7 @@ impl From<Error> for String {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Info {
+    pub version: u8,
     pub battery: u8,
     /// 0 battery, 1 charging, 2 full.
     pub power: u8,
@@ -141,7 +142,7 @@ impl Via {
     /// `None` when the firmware has no KeyLab channel.
     pub fn info(&mut self) -> Result<Option<Info>, Error> {
         match self.call(&[0x08, KEYLAB, 1], 3) {
-            Ok(r) if r[3..5] == *b"KL" => Ok(Some(Info { battery: r[6], power: r[7], effect: r[10] })),
+            Ok(r) if r[3..5] == *b"KL" => Ok(Some(Info { version: r[5], battery: r[6], power: r[7], effect: r[10] })),
             Ok(_) | Err(Error::Unsupported) => Ok(None),
             Err(e) => Err(e),
         }
@@ -176,16 +177,19 @@ pub struct Fake {
     pub pixels: Option<Vec<Rgb>>,
     /// Seconds until the lights go off; `None` = KeyLab firmware from before this setting.
     pub idle: Option<u8>,
-    queue: std::collections::VecDeque<Report>,
+    pub queue: std::collections::VecDeque<Report>,
 }
 
 impl Fake {
+    /// Whether the last command was answered with FF.
+    pub fn refused(&self) -> bool { self.queue.back().is_some_and(|r| r[0] == 0xFF) }
+
     /// `None` = refused with FF.
     fn keylab(&mut self, q: &Report, r: &mut Report) -> Option<()> {
         let px = self.pixels.as_mut()?;
         let (first, count) = (q[3] as usize, q[4] as usize);
         match (q[0], q[2]) {
-            (0x08, 1) => r[3..11].copy_from_slice(&[b'K', b'L', 1, 76, 0, 2, 124, 46]),
+            (0x08, 1) => r[3..11].copy_from_slice(&[b'K', b'L', 3, 76, 0, 2, 124, 46]),
             (0x07 | 0x08, 2) if count <= MAX_PIXELS => {
                 for (p, b) in px.get_mut(first..first + count)?.iter_mut().zip(r[5..].chunks_mut(3)) {
                     if q[0] == 7 { p.copy_from_slice(b) } else { b.copy_from_slice(p) }
@@ -293,7 +297,7 @@ mod tests {
         assert_eq!(vendor.save(KEYLAB), Err(Error::Unsupported));
 
         let mut v = via(Fake { pixels: Some(vec![[0; 3]; 124]), ..Default::default() });
-        assert_eq!(v.info(), Ok(Some(Info { battery: 76, power: 0, effect: 46 })));
+        assert_eq!(v.info(), Ok(Some(Info { version: 3, battery: 76, power: 0, effect: 46 })));
         let colors: Vec<Rgb> = (1..=9).map(|i| [i, i + 100, 255 - i]).collect();
         v.set_pixels(115, &colors).unwrap();
         assert_eq!(v.get_pixels(115, 9), Ok(colors));

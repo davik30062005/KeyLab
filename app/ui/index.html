@@ -22,7 +22,7 @@
 </nav>
 
 <aside class="side">
-  <h1>KeyLab</h1>
+  <h1>KeyLab <small id="version"></small></h1>
   <button class="devcard" id="devcard">
     <span class="devthumb"><svg aria-hidden="true"><use href="#i-kb"/></svg><i id="devdot"></i></span>
     <span class="devtext"><small id="devstate"></small><b id="devname"></b></span>
@@ -56,6 +56,10 @@
       </div>
       <div class="board-wrap"><div class="board" id="board" aria-hidden="true"></div></div>
       <p class="caption" id="caption"></p>
+      <div class="air" id="air" hidden>
+        <p id="airtext" role="status"></p>
+        <button class="ghost" id="resend">Gửi lại tất cả</button>
+      </div>
       <section class="keyedit" id="keyedit" aria-labelledby="keyedit-title" hidden>
         <div class="keyhead">
           <h2 id="keyedit-title">Màu từng phím</h2>

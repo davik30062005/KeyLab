@@ -27,6 +27,7 @@ connect_demo({ definitionId })      -> Session        (simulated keyboard, batte
 disconnect()                        -> null
 set_value({ key, data: u8[] })      -> null           applies live, not persisted on the keyboard
 save_values()                       -> null           persists to the keyboard
+app_version()                       -> string
 get_battery()                       -> Battery
   Battery { status: "ok"|"unsupported"|"unavailable", percent: number|null, charging: bool|null, source: string }
 Session { demo, device: Device, definition: Definition, protocol: number, legends: string[] (same order as definition.keys),
@@ -59,5 +60,11 @@ set_value({ key: "keylab_keys", data }) takes the whole array; the backend sends
 The demo keyboard for the RS8 is live (effectId 46, all colours 0).
 get_battery() uses info when live: percent from the reply, charging = (power == 1), source "Cáp USB".
 
-## 2.4G dongle (36B0:3002)
-Never opened or sent anything: the RS8 does not answer battery requests through it.
+## 2.4G receiver (36B0:3002)
+Its VIA interface is never opened: the RS8 does not answer there. Lights are sent through the Num/Caps/Scroll light byte of its
+keyboard interface (`link.rs`, frame format there), KeyLab firmware 3 or later only. Nothing can be read back, so the state last seen over
+the cable is kept in `rs8-state.json` (app data) and updated with every change.
+Device gains `wireless: bool`; `definitionId` of the receiver is null until that state exists. A wireless Session has `device.wireless`.
+link_status() -> { pending: number, error: string|null } | null      frames still to send
+resend()      -> null                                                 sends every value and colour again, and saves the channels without unsaved edits
+save_values() waits until everything was sent. get_battery() is "unsupported".

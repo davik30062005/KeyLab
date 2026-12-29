@@ -168,3 +168,9 @@ dialog .row { justify-content: flex-end; margin-top: 18px; }
 .fngrid h4 { margin-bottom: 6px; color: var(--yellow); }
 .empty .fngrid p { display: flex; gap: 8px; align-items: center; margin: 4px 0; max-width: 230px; }
 kbd { font: 12px Consolas, monospace; padding: 2px 7px; border-radius: 4px; background: var(--panel2); border: 1px solid var(--line); color: var(--text); white-space: nowrap; }
+
+.air { display: flex; align-items: center; gap: 16px; margin: 0 0 14px; padding: 10px 14px; border-radius: 10px; background: color-mix(in srgb, currentColor 6%, transparent); }
+.air[hidden] { display: none; }
+.air p { flex: 1; margin: 0; font-size: 13px; }
+.air .ghost { flex: none; }
+.side h1 small { margin-left: 4px; font-size: 12px; font-weight: 500; color: var(--dim); }

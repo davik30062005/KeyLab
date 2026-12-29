@@ -2,6 +2,7 @@
 
 mod battery;
 mod definition;
+mod link;
 mod via;
 
 use battery::Battery;
@@ -9,6 +10,7 @@ use definition::{Body, Choice, Control, Definition, Node};
 use hidapi::HidApi;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use link::{Air, Sender, State as Known};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use tauri::{AppHandle, Manager, State};
@@ -41,6 +43,8 @@ struct Device {
     pid: u16,
     product: String,
     definition_id: Option<String>,
+    /// The 2.4G receiver: lights can be sent, nothing can be read.
+    wireless: bool,
 }
 
 #[derive(Serialize)]
@@ -75,6 +79,11 @@ struct Active {
     touched: BTreeSet<u8>,
     /// Only when the firmware has the KeyLab channel.
     pixels: Option<Pixels>,
+    /// What the keyboard has, kept for use without a cable. `None` when its firmware cannot listen without one.
+    state: Option<Known>,
+    state_changed: bool,
+    /// Set when changes go through the 2.4G receiver.
+    air: Option<Sender>,
 }
 
 struct Pixels {
@@ -95,7 +104,31 @@ impl Active {
         }
         self.via.set_value(&c.path, data)?;
         self.touched.insert(c.path[0]);
+        let path = c.path.clone();
+        self.know(&path, data);
         Ok(())
+    }
+
+    /// Everything again without a cable. Unsaved edits stay unsaved; what counts as saved is saved again.
+    fn resend(&self) {
+        let (Some(air), Some(s)) = (&self.air, &self.state) else { return };
+        let mut values: Vec<_> = s.values.iter().map(|(path, v)| {
+            let raw = if *path == [3, 1] { as_written(self.vid, self.pid, "id_qmk_rgb_matrix_brightness", v.clone()) } else { v.clone() };
+            (path.clone(), raw)
+        }).collect();
+        values.push((vec![via::KEYLAB, 3], vec![s.idle]));
+        air.resend(values, &s.pixels[..87], link::LIGHTS.into_iter().filter(|ch| !self.touched.contains(ch)).collect());
+    }
+
+    fn know(&mut self, path: &[u8], data: &[u8]) {
+        let Some(s) = &mut self.state else { return };
+        let data = as_reported(path, data);
+        match s.values.iter_mut().find(|v| v.0 == path) {
+            _ if path == [via::KEYLAB, 3] => s.idle = data[0],
+            Some(v) => v.1 = data,
+            None => s.values.push((path.into(), data)),
+        }
+        self.state_changed = true;
     }
 
     fn set_key_colors(&mut self, data: &[u8]) -> Result<(), String> {
@@ -110,6 +143,10 @@ impl Active {
             let colors: Vec<Rgb> = want.range(first..).take(count).map(|(_, c)| *c).collect();
             self.via.set_pixels(first, &colors)?;
             self.touched.insert(via::KEYLAB);
+            if let Some(s) = &mut self.state {
+                s.pixels[first as usize..][..count].copy_from_slice(&colors);
+                self.state_changed = true;
+            }
             p.sent.extend((first..).zip(colors));
         }
         Ok(())
@@ -145,6 +182,30 @@ fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
 
 fn choices_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data_dir(app)?.with_file_name("choices.json"))
+}
+
+/// The RS8 as last seen, for the 2.4G receiver.
+fn known_file(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.with_file_name("rs8-state.json"))
+}
+
+fn known(app: &AppHandle) -> Option<Known> {
+    let s: Known = serde_json::from_slice(&std::fs::read(known_file(app).ok()?).ok()?).ok()?;
+    s.usable().then_some(s)
+}
+
+fn keep(app: &AppHandle, a: &mut Active) {
+    let unsent = a.air.as_ref().map(Sender::status).is_some_and(|s| s.pending > 0 || s.error.is_some());
+    if let Some(s) = a.state.as_mut().filter(|s| s.unsent != unsent) {
+        s.unsent = unsent;
+        a.state_changed = true;
+    }
+    if !a.state_changed || a.demo { return }
+    if let (Some(s), Ok(file)) = (&a.state, known_file(app)) {
+        if serde_json::to_vec(s).is_ok_and(|b| std::fs::write(file, b).is_ok()) {
+            a.state_changed = false;
+        }
+    }
 }
 
 fn choices(app: &AppHandle) -> HashMap<String, String> {
@@ -202,16 +263,23 @@ fn scan(app: &AppHandle) -> Result<(HidApi, Vec<Device>), String> {
     let api = HidApi::new().map_err(|e| format!("Không đọc được danh sách thiết bị: {e}"))?;
     let defs = definitions(app)?;
     let picks = choices(app);
+    let rs8 = known(app).map(|_| defs[0].id.clone());
     let list = api.device_list()
         .filter(|d| d.usage_page() == via::USAGE_PAGE && d.usage() == via::USAGE)
         .map(|d| {
             let (vid, pid) = (d.vendor_id(), d.product_id());
             let picked = picks.get(&format!("{vid:04x}:{pid:04x}")).filter(|id| defs.iter().any(|x| &x.id == *id)).cloned();
+            let wireless = (vid, pid) == link::DONGLE;
+            if wireless {
+                let product = d.product_string().unwrap_or("").trim().to_string();
+                return Device { id: device_id(&d.path().to_string_lossy()), vid, pid, product, definition_id: rs8.clone(), wireless };
+            }
             Device {
                 id: device_id(&d.path().to_string_lossy()),
                 vid, pid,
                 product: d.product_string().unwrap_or("").trim().to_string(),
                 definition_id: picked.or_else(|| defs.iter().find(|x| x.vid == vid && x.pid == pid).map(|x| x.id.clone())),
+                wireless,
             }
         })
         .collect();
@@ -225,6 +293,11 @@ fn as_written(vid: u16, pid: u16, key: &str, mut v: Vec<u8>) -> Vec<u8> {
         v[0] = (v[0] as u32 * 160).div_ceil(255) as u8;
     }
     v
+}
+
+/// The other way round, rounded down as the keyboard does.
+fn as_reported(path: &[u8], data: &[u8]) -> Vec<u8> {
+    if path == [3, 1] { vec![(data[0].min(160) as u32 * 255 / 160) as u8] } else { data.to_vec() }
 }
 
 fn start(mut via: Via, device: Device, mut def: Definition, demo: bool) -> Result<(Active, Session), String> {
@@ -259,7 +332,7 @@ fn start(mut via: Via, device: Device, mut def: Definition, demo: bool) -> Resul
         vec![]
     };
     let info = if is_rs8 && protocol >= 11 { via.info()? } else { None };
-    let mut pixels = None;
+    let (mut pixels, mut state) = (None, None);
     if let Some(info) = info {
         let used: BTreeSet<u8> = key_leds.iter().flatten().copied().collect();
         let mut sent = BTreeMap::new();
@@ -278,9 +351,20 @@ fn start(mut via: Via, device: Device, mut def: Definition, demo: bool) -> Resul
             Err(via::Error::Unsupported) => {} // KeyLab firmware from before this setting
             Err(e) => return Err(e.into()),
         }
+        if info.version >= link::MIN_VERSION {
+            let mut leds = vec![[0; 3]; 124];
+            for (led, c) in &sent { leds[*led as usize] = *c; }
+            state = Some(Known {
+                values: controls.iter().filter(|(k, _)| *k != IDLE).filter_map(|(k, c)| Some((c.path.clone(), as_reported(&c.path, values.get(k)?)))).collect(),
+                keymap: map.iter().flat_map(|c| c.to_be_bytes()).collect(),
+                pixels: leds,
+                idle: values.get(IDLE).map_or(30, |v| v[0]),
+                unsent: false,
+            });
+        }
         pixels = Some(Pixels { leds: key_leds.clone(), sent });
     }
-    let active = Active { via, demo, vid: device.vid, pid: device.pid, controls, touched: BTreeSet::new(), pixels };
+    let active = Active { via, demo, vid: device.vid, pid: device.pid, controls, touched: BTreeSet::new(), pixels, state_changed: state.is_some(), state, air: None };
     Ok((active, Session { demo, device, definition: def, protocol, legends, values, unavailable, key_leds }))
 }
 
@@ -305,7 +389,12 @@ fn fake(def: &Definition) -> Result<Fake, String> {
 // ---- commands ("async" = off the UI thread, because HID calls block) ------
 
 #[tauri::command(async)]
-fn list_devices(app: AppHandle) -> Result<Vec<Device>, String> { Ok(scan(&app)?.1) }
+fn list_devices(app: AppHandle, state: State<'_, App>) -> Result<Vec<Device>, String> {
+    if let Some(a) = lock(&state.active).as_mut() {
+        keep(&app, a); // called every few seconds
+    }
+    Ok(scan(&app)?.1)
+}
 
 #[tauri::command(async)]
 fn list_definitions(app: AppHandle) -> Result<Vec<Summary>, String> {
@@ -346,13 +435,30 @@ fn remove_definition(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command(async)]
 fn connect(app: AppHandle, state: State<'_, App>, device_id: String, definition_id: String) -> Result<Session, String> {
     let mut slot = lock(&state.active);
+    if let Some(a) = slot.as_mut() { keep(&app, a) }
     *slot = None; // close the old handle first
     let def = find_definition(&app, &definition_id)?;
     let (api, devices) = scan(&app)?;
     let mut device = devices.into_iter().find(|d| d.id == device_id).ok_or("Bàn phím đã bị rút ra.")?;
     device.definition_id = Some(definition_id.clone());
+    if device.wireless {
+        let state = known(&app).ok_or("Hãy cắm cáp USB một lần để KeyLab đọc đèn của bàn phím, sau đó mới chỉnh được qua 2.4G.")?;
+        let keys = api.device_list()
+            .find(|d| (d.vendor_id(), d.product_id()) == link::DONGLE && d.interface_number() == 0 && (d.usage_page(), d.usage()) == (1, 6))
+            .ok_or("Không tìm thấy phần bàn phím của đầu thu 2.4G.")?;
+        let (air, sender) = Air::open(&state, &keys.path().to_string_lossy())?;
+        let keyboard = Device { vid: RS8_ID.0, pid: RS8_ID.1, ..device };
+        let (mut active, session) = start(Via::new(Box::new(air)), keyboard, def, false)?;
+        active.air = Some(sender);
+        if state.unsent { active.resend() }
+        *slot = Some(active);
+        return Ok(session);
+    }
     let key = format!("{:04x}:{:04x}", device.vid, device.pid);
     let (active, session) = start(Via::new(Box::new(Hid::open(&api, &device_id)?)), device, def, false)?;
+    if (active.vid, active.pid) == RS8_ID && active.state.is_none() {
+        let _ = std::fs::remove_file(known_file(&app)?); // other firmware now, which does not listen to the receiver
+    }
     let mut picks = choices(&app);
     if picks.insert(key, definition_id.clone()) != Some(definition_id) {
         let _ = std::fs::write(choices_file(&app)?, serde_json::to_vec_pretty(&picks).unwrap_or_default());
@@ -364,14 +470,18 @@ fn connect(app: AppHandle, state: State<'_, App>, device_id: String, definition_
 #[tauri::command(async)]
 fn connect_demo(app: AppHandle, state: State<'_, App>, definition_id: String) -> Result<Session, String> {
     let def = find_definition(&app, &definition_id)?;
-    let device = Device { id: "demo".into(), vid: def.vid, pid: def.pid, product: def.name.clone(), definition_id: Some(definition_id) };
+    let device = Device { id: "demo".into(), vid: def.vid, pid: def.pid, product: def.name.clone(), definition_id: Some(definition_id), wireless: false };
     let (active, session) = start(Via::new(Box::new(fake(&def)?)), device, def, true)?;
     *lock(&state.active) = Some(active);
     Ok(session)
 }
 
 #[tauri::command(async)]
-fn disconnect(state: State<'_, App>) { *lock(&state.active) = None; }
+fn disconnect(app: AppHandle, state: State<'_, App>) {
+    let mut slot = lock(&state.active);
+    if let Some(a) = slot.as_mut() { keep(&app, a) }
+    *slot = None;
+}
 
 const NOT_CONNECTED: &str = "Chưa kết nối bàn phím.";
 
@@ -382,13 +492,35 @@ fn set_value(state: State<'_, App>, key: String, data: Vec<u8>) -> Result<(), St
 }
 
 #[tauri::command(async)]
-fn save_values(state: State<'_, App>) -> Result<(), String> {
+fn save_values(app: AppHandle, state: State<'_, App>) -> Result<(), String> {
     let mut slot = lock(&state.active);
     let a = slot.as_mut().ok_or(NOT_CONNECTED)?;
+    let asked = a.touched.clone();
     while let Some(&ch) = a.touched.iter().next() {
         a.via.save(ch)?;
         a.touched.remove(&ch);
     }
+    keep(&app, a);
+    let air = a.air.clone();
+    drop(slot); // sending takes a while; the lights stay usable meanwhile
+    let done = air.map_or(Ok(()), |s| s.finish());
+    if done.is_err() {
+        if let Some(a) = lock(&state.active).as_mut().filter(|a| a.air.is_some()) {
+            a.touched.extend(asked); // the next save sends the command again
+        }
+    }
+    done
+}
+
+/// Frames still to be sent without a cable; `None` with one.
+#[tauri::command(async)]
+fn link_status(state: State<'_, App>) -> Option<link::Status> {
+    lock(&state.active).as_ref()?.air.as_ref().map(Sender::status)
+}
+
+#[tauri::command(async)]
+fn resend(state: State<'_, App>) -> Result<(), String> {
+    lock(&state.active).as_ref().ok_or(NOT_CONNECTED)?.resend();
     Ok(())
 }
 
@@ -399,6 +531,9 @@ fn get_battery(state: State<'_, App>) -> Result<Battery, String> {
     let a = slot.as_mut().ok_or(NOT_CONNECTED)?;
     if a.demo {
         return Ok(Battery { status: "ok".into(), percent: Some(76), charging: Some(false), source: "Mô phỏng".into() });
+    }
+    if a.air.is_some() {
+        return Ok(Battery { status: "unsupported".into(), percent: None, charging: None, source: "2.4G".into() });
     }
     if a.pixels.is_some() {
         return Ok(match a.via.info() {
@@ -412,16 +547,29 @@ fn get_battery(state: State<'_, App>) -> Result<Battery, String> {
 #[tauri::command(async)]
 fn list_bluetooth() -> Vec<battery::Wireless> { battery::wireless() }
 
+#[tauri::command]
+fn app_version() -> &'static str { env!("CARGO_PKG_VERSION") }
+
 fn main() {
     tauri::Builder::default()
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             list_devices, list_definitions, import_definitions, remove_definition,
-            connect, connect_demo, disconnect, set_value, save_values, get_battery,
-            list_bluetooth
+            connect, connect_demo, disconnect, set_value, save_values, get_battery, link_status, resend,
+            list_bluetooth, app_version
         ])
-        .run(tauri::generate_context!())
-        .expect("Không khởi động được KeyLab");
+        .build(tauri::generate_context!())
+        .expect("Không khởi động được KeyLab")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(mut a) = lock(&app.state::<App>().active).take() {
+                    keep(app, &mut a);
+                    let air = a.air.is_some();
+                    drop(a);
+                    if air { std::thread::sleep(std::time::Duration::from_millis(400)) } // the lock lights are put right
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -454,7 +602,7 @@ mod tests {
 
     fn session(id: (u16, u16), live: bool, left: usize) -> (Active, Session, Log) {
         let def = definition::parse(RS8, true).unwrap();
-        let device = Device { id: "demo".into(), vid: id.0, pid: id.1, product: String::new(), definition_id: None };
+        let device = Device { id: "demo".into(), vid: id.0, pid: id.1, product: String::new(), definition_id: None, wireless: false };
         let mut fake = fake(&def).unwrap();
         if !live {
             fake.pixels = None;
@@ -518,12 +666,40 @@ mod tests {
     #[test]
     fn older_keylab_firmware_has_no_idle_time() {
         let def = definition::parse(RS8, true).unwrap();
-        let device = Device { id: "demo".into(), vid: RS8_ID.0, pid: RS8_ID.1, product: String::new(), definition_id: None };
+        let device = Device { id: "demo".into(), vid: RS8_ID.0, pid: RS8_ID.1, product: String::new(), definition_id: None, wireless: false };
         let mut fake = fake(&def).unwrap();
         fake.idle = None;
         let (mut a, s) = start(Via::new(Box::new(fake)), device, def, false).unwrap();
         assert!(s.values.contains_key(KEY_COLORS) && !s.values.contains_key(IDLE));
         assert!(s.unavailable.is_empty() && a.set(IDLE, &[10]).is_err());
+    }
+
+    #[test]
+    fn known_state_rebuilds_the_session() {
+        let (mut a, s, _) = session(RS8_ID, true, 99);
+        a.set("id_qmk_rgb_matrix_brightness", &[77]).unwrap();
+        a.set("id_qmk_rgblight_brightness", &[33]).unwrap();
+        a.set(IDLE, &[10]).unwrap();
+        a.set(KEY_COLORS, &paint(&s, |l| [l, 1, 2])).unwrap();
+        assert!(a.state_changed);
+        let text = serde_json::to_string(a.state.as_ref().unwrap()).unwrap();
+        let again: Known = serde_json::from_str(&text).unwrap();
+        assert!(again.usable());
+        let device = Device { id: "x".into(), vid: RS8_ID.0, pid: RS8_ID.1, product: String::new(), definition_id: None, wireless: true };
+        let (_, t) = start(Via::new(Box::new(again.fake())), device, definition::parse(RS8, true).unwrap(), false).unwrap();
+        let mut want = s.values.clone();
+        want.insert("id_qmk_rgb_matrix_brightness".into(), vec![77]);
+        want.insert("id_qmk_rgblight_brightness".into(), vec![33]);
+        want.insert(IDLE.into(), vec![10]);
+        want.insert(KEY_COLORS.into(), paint(&s, |l| [l, 1, 2]));
+        assert_eq!((t.values, t.legends), (want, s.legends));
+    }
+
+    #[test]
+    fn brightness_scales_match_measurements() {
+        for (set, got) in [(0, 0), (1, 1), (15, 23), (40, 63), (80, 127), (120, 191), (159, 253), (160, 255)] {
+            assert_eq!(as_reported(&[3, 1], &[set]), vec![got]);
+        }
     }
 
     #[test]

@@ -25,8 +25,12 @@ const S = {
 };
 const IDLE = "keylab_idle"; // seconds until the lights go off; a setting of the keyboard, not of a light profile
 const PK = "keylab_keys"; // r,g,b per key of the definition
-const isDongle = (d) => d.vid === 0x36B0 && d.pid === 0x3002; // 2.4G receiver: recognised, never opened
+const isDongle = (d) => d.vid === 0x36B0 && d.pid === 0x3002; // 2.4G receiver: lights can be sent through it, nothing can be read
 const hasDongle = () => S.devices.some(isDongle);
+const isRs8 = (k) => /^rs ?8/i.test(k.name);
+// The Bluetooth keyboard to talk about: with the RS8's receiver in, another brand's keyboard does not count.
+const btMain = () => S.bt.find(isRs8) ?? (hasDongle() ? null : S.bt[0] ?? null);
+const onAir = () => !!S.session?.device.wireless;
 const board = createBoard($("board"));
 
 /* ---------- small helpers ---------- */
@@ -140,6 +144,9 @@ function step(from, to, side) {
 const undo = () => step(S.undo, S.redo, "before");
 const redo = () => step(S.redo, S.undo, "after");
 
+// Saving over 2.4G takes long, and nothing has to wait for it.
+const blocked = () => S.busy && !onAir();
+
 async function save() {
   if (!S.session || S.busy || !dirtyKeys().length) return;
   const session = S.session;
@@ -148,9 +155,9 @@ async function save() {
     while (pump) await pump;
     const snapshot = { ...S.values };
     await invoke("save_values");
-    if (S.session === session) { S.saved = snapshot; toast("Đã lưu vào bàn phím."); }
+    if (S.session === session) { S.saved = snapshot; toast(onAir() ? "Đã gửi lệnh lưu tới bàn phím." : "Đã lưu vào bàn phím."); }
   } catch (e) { toast(`Chưa lưu được: ${message(e)}`, true); }
-  S.busy = false; refresh();
+  S.busy = false; render(); // the other page was drawn with its buttons off
 }
 
 /* ---------- LED cards ---------- */
@@ -370,7 +377,7 @@ function keysProfile(old) {
 }
 // Colours the selected keys. Other profiles stay as they are: "Từng phím" takes over first.
 function colorKeys(next, gesture) {
-  if (S.session && S.perKey && !S.busy && board.selected.size) {
+  if (S.session && S.perKey && !blocked() && board.selected.size) {
     if (!keysMode()) useProfile("keys");
     else if (S.store.active !== "keys") S.store.active = "keys"; // these colours are already showing: carry on from them
     S.edit = next;
@@ -495,7 +502,7 @@ function remember() {
 }
 function useProfile(id) {
   const target = S.store?.profiles[id];
-  if (!target || S.busy) return;
+  if (!target || blocked()) return;
   const effects = new Map(S.cards.filter((c) => c.fx).map((c) => [c.fx.key, c.offValue]));
   // Firmware ignores a colour while its zone is off, so switch on first and off last.
   const order = (k) => (!effects.has(k) ? 1 : number(target[k]) === effects.get(k) ? 2 : 0);
@@ -540,13 +547,13 @@ async function readBattery() {
 }
 // Without a session: any Bluetooth keyboard. With one: only the same keyboard, matched by name ("RS 8-1" is an "RS 8").
 function btFor(s) {
-  if (!s) return S.bt[0] ?? null;
+  if (!s) return btMain();
   if (s.demo) return null;
   const names = [s.definition.name, s.device.product].filter(Boolean).map((n) => n.toLowerCase());
   return S.bt.find((k) => names.some((n) => k.name.toLowerCase().startsWith(n))) ?? null;
 }
 function renderBattery() {
-  const el = $("battery"), wireless = btFor(S.session), dongle = !S.session && hasDongle();
+  const el = $("battery"), wireless = btFor(S.session), dongle = onAir() || (!S.session && hasDongle());
   const useBt = wireless && S.battery?.status !== "ok";
   const b = useBt ? { status: wireless.percent === null ? "unavailable" : "ok", percent: wireless.percent, charging: null, source: `Bluetooth, ${wireless.name}` } : dongle ? { status: "unsupported" } : S.battery;
   el.hidden = !S.session && !wireless && !dongle;
@@ -573,8 +580,8 @@ function reset() {
 async function leaveOk() {
   return !S.session || !dirtyKeys().length || ask("Có thay đổi đèn chưa lưu vào bàn phím. Vẫn rời đi?", "Rời đi, không lưu");
 }
-async function open(cmd, args, quiet) {
-  if (S.busy || !(await leaveOk())) return;
+async function open(cmd, args, quiet, sure) {
+  if (S.busy || !(sure || (await leaveOk()))) return;
   S.busy = true; render();
   try {
     if (S.session) { const old = S.session.device?.id; reset(); if (old) S.held.add(old); await invoke("disconnect"); }
@@ -597,15 +604,29 @@ async function open(cmd, args, quiet) {
   S.busy = false; render();
   if (!S.session) readBattery();
 }
-const connect = (deviceId, definitionId, quiet) => open("connect", { deviceId, definitionId }, quiet);
+const connect = (deviceId, definitionId, quiet, sure) => open("connect", { deviceId, definitionId }, quiet, sure);
 const demo = (definitionId) => open("connect_demo", { definitionId });
 async function disconnect() {
-  if (S.busy || !(await leaveOk())) return;
+  if (blocked() || !(await leaveOk())) return;
   if (S.session?.demo) S.held.clear();
   else if (S.session) S.held.add(S.session.device.id);
   reset(); render();
   try { await invoke("disconnect"); } catch (e) { toast(message(e), true); }
   readBattery();
+}
+
+// 2.4G: colours take seconds to arrive, so show how that goes.
+let air = { pending: 0, error: null };
+function renderAir() {
+  $("air").hidden = !onAir();
+  $("airtext").textContent = air.error ? `Chưa gửi được: ${air.error}`
+    : air.pending ? `Đang gửi qua 2.4G, còn ${air.pending} gói. Đèn Num và Caps có thể nháy.`
+    : "Đang chỉnh qua 2.4G, đèn đổi sau vài giây. Nếu đèn thật không đổi theo, gõ vài phím cho bàn phím thức rồi bấm Gửi lại tất cả.";
+}
+async function checkAir() {
+  if (!onAir()) return;
+  try { air = (await invoke("link_status")) ?? { pending: 0, error: null }; } catch (e) { air = { pending: 0, error: message(e) }; }
+  renderAir();
 }
 
 let checking = false;
@@ -622,17 +643,28 @@ async function checkDevices() {
     if (!S.session) S.battery = null;
     for (const id of S.held) if (!list.some((d) => d.id === id)) S.held.delete(id);
     S.scanError = null;
-    if (S.session && !S.session.demo && !S.busy && !list.some((d) => d.id === S.session.device.id)) {
+    if (S.session && !S.session.demo && !S.busy && (!list.some((d) => d.id === S.session.device.id) || (onAir() && btFor(S.session)))) {
       const unsaved = dirtyKeys().length;
       reset(); S.lost = look = true;
       toast(`Bàn phím đã ngắt kết nối.${unsaved ? " Thay đổi chưa lưu có thể đã mất." : ""}`, true);
-      invoke("disconnect").catch(() => {});
+      await invoke("disconnect").catch(() => {});
       render();
     } else if (changed) render();
     if (!S.session && !S.busy) {
-      const d = list.find((x) => x.definitionId && !isDongle(x) && !S.held.has(x.id));
+      const free = (x) => x.definitionId && !S.held.has(x.id);
+      // A cable is better; the receiver stays plugged in while the keyboard uses a cable or Bluetooth.
+      const d = list.find((x) => free(x) && !isDongle(x)) ?? (S.bt.some(isRs8) || !list.every(isDongle) ? null : list.find(free));
       if (d) { checking = false; await connect(d.id, d.definitionId, true); }
       else if (look) readBattery();
+    } else if (onAir() && !S.busy) {
+      const d = list.find((x) => x.definitionId && !isDongle(x) && !S.held.has(x.id));
+      if (d) {
+        const receiver = S.session.device.id;
+        const edits = dirtyKeys().map((k) => [k, S.values[k]]);
+        checking = false; await connect(d.id, d.definitionId, true, true);
+        S.held.delete(receiver); // back to it once the cable is out
+        if (S.session) for (const [k, v] of edits) if (S.values[k]) change(k, v); // still unsaved, now over the cable
+      }
     }
   } catch (e) {
     const m = message(e);
@@ -653,7 +685,11 @@ function renderDevices() {
     const live = S.session && !S.session.demo && S.session.device.id === d.id;
     if (isDongle(d) && !live) return h("div", { className: "item" },
       h("div", { className: "itemhead" }, h("b", { textContent: d.product || "Đầu thu 2.4G" }), h("code", { textContent: ids(d) }), h("span", { className: "tag", textContent: "2.4G" })),
-      h("p", { className: "note", textContent: "Qua 2.4G không xem được pin và không đổi được đèn. Muốn đổi đèn LED, hãy cắm cáp USB và gạt công tắc về OFF." }));
+      h("p", { className: "note", textContent: d.definitionId ? "Đổi được đèn qua 2.4G, không xem được pin." : AIR_FIRST }),
+      d.definitionId ? h("div", { className: "row" }, h("button", { className: "primary", textContent: "Kết nối", disabled: S.busy, onclick: () => connect(d.id, d.definitionId) })) : null);
+    if (isDongle(d)) return h("div", { className: "item live" },
+      h("div", { className: "itemhead" }, h("b", { textContent: d.product || "Đầu thu 2.4G" }), h("code", { textContent: ids(d) }), h("span", { className: "tag on", textContent: "Đang kết nối" })),
+      h("div", { className: "row" }, h("button", { className: "ghost", textContent: "Ngắt kết nối", onclick: disconnect })));
     const chosen = S.choice[d.id] ?? (live ? S.session.definition.id : d.definitionId) ?? "";
     const near = [...S.defs].sort((a, b) => (b.vid === d.vid) - (a.vid === d.vid) || a.name.localeCompare(b.name));
     const sel = h("select", { disabled: S.busy }, h("option", { value: "", textContent: "Chọn file JSON…" }),
@@ -690,14 +726,15 @@ function renderDevices() {
   }));
 }
 
-// Lights can be changed without a cable only on the keyboard itself (RS8 default keymap).
+const AIR_FIRST = "Để đổi đèn qua 2.4G, hãy cắm cáp USB và gạt công tắc về OFF một lần cho KeyLab đọc đèn của bàn phím. Cần firmware KeyLab bản 4.";
+// Keys that change the lights on the keyboard itself (RS8 default keymap).
 const FN_KEYS = [
   ["Đèn nền phím", [["\\", "đổi hiệu ứng"], ["Enter", "đổi màu"], ["↑ ↓", "sáng, tối"], ["← →", "chậm, nhanh"], ["Delete", "bật, tắt"]]],
   ["Đèn logo", [["Space", "đổi hiệu ứng"], ["Shift phải", "đổi màu"], ["= -", "sáng, tối"]]],
   ["Đèn viền", [["/", "đổi hiệu ứng"], ["Ctrl phải", "đổi màu"], [". ,", "sáng, tối"]]],
   ["Pin", [["Backspace", "giữ để xem, sáng đủ 10 phím số là đầy"]]],
 ];
-const wirelessRs8 = () => !S.session && (S.bt.length ? /^rs ?8/i.test(S.bt[0].name) : hasDongle());
+const wirelessRs8 = () => !S.session && (btMain() ? isRs8(btMain()) : hasDongle());
 function fnHelp() {
   return h("section", { className: "fnkeys" },
     h("h3", { textContent: "Chỉnh ngay trên bàn phím: giữ Fn và bấm" }),
@@ -710,11 +747,11 @@ function renderEmpty() {
   const wired = S.devices.filter((d) => !isDongle(d)), dongle = hasDongle();
   const unmatched = wired.find((d) => !d.definitionId);
   const [title, text] = S.busy ? ["Đang kết nối…", "Đang đọc trạng thái đèn từ bàn phím."]
-    : S.bt.length ? [`${S.bt[0].name} đang dùng Bluetooth`, "KeyLab chỉ xem được pin ở chế độ này. Muốn đổi đèn LED bằng KeyLab, hãy cắm cáp USB và gạt công tắc về OFF."]
+    : btMain() ? [`${btMain().name} đang dùng Bluetooth`, "KeyLab chỉ xem được pin ở chế độ này. Muốn đổi đèn LED bằng KeyLab, hãy cắm cáp USB và gạt công tắc về OFF."]
     : S.lost && !dongle ? ["Bàn phím đã ngắt kết nối", "Cắm lại cáp USB, KeyLab sẽ tự kết nối."]
     : unmatched ? ["Bàn phím này chưa có file JSON", `Đã thấy ${unmatched.product || "thiết bị"} (${ids(unmatched)}). Hãy chọn hoặc nạp file JSON của nó.`]
     : wired.length ? ["Chưa kết nối", "Chọn bàn phím để bắt đầu chỉnh đèn."]
-    : dongle ? ["Đang dùng 2.4G", "Ở chế độ này KeyLab không xem được pin và không đổi được đèn. Muốn đổi đèn LED, hãy cắm cáp USB và gạt công tắc về OFF, hoặc dùng các phím bên dưới."]
+    : dongle ? ["Đang dùng 2.4G", S.devices.some((d) => d.definitionId) ? "Bấm kết nối để chỉnh đèn qua 2.4G." : `${AIR_FIRST} Bạn cũng có thể dùng các phím bên dưới.`]
     : ["Chưa thấy bàn phím", "Cắm bàn phím bằng cáp USB và gạt sang chế độ dây (USB). KeyLab tự nhận khi cắm vào."];
   const first = S.defs[0];
   $("led-empty").replaceChildren(h("h2", { textContent: title }), h("p", { textContent: text }),
@@ -739,8 +776,9 @@ function refresh() {
   $("save").textContent = S.busy && S.session ? "Đang lưu…" : n || !S.session ? "Lưu vào bàn phím" : "Đã lưu";
   $("undo").disabled = !S.session || !S.undo.length || S.busy;
   $("redo").disabled = !S.session || !S.redo.length || S.busy;
-  $("subtitle").textContent = !S.session ? (S.bt.length ? "Bluetooth, chỉ xem pin" : hasDongle() ? "2.4G" : "Chưa kết nối") : n ? "Có thay đổi chưa lưu"
-    : S.session.demo ? "Giả lập, không gửi tới bàn phím thật" : "Đã kết nối";
+  $("subtitle").textContent = !S.session ? (btMain() ? "Bluetooth, chỉ xem pin" : hasDongle() ? "2.4G" : "Chưa kết nối") : n ? "Có thay đổi chưa lưu"
+    : S.session.demo ? "Giả lập, không gửi tới bàn phím thật" : onAir() ? "Đang chỉnh qua 2.4G" : "Đã kết nối";
+  renderAir();
   $("subtitle").classList.toggle("dirty", n > 0);
 }
 function render() {
@@ -750,9 +788,9 @@ function render() {
   $("page-devices").hidden = S.page !== "devices";
   $("led-body").hidden = !s; $("led-empty").hidden = !!s;
   if (s) board.layout(); // it was built while hidden, so it has no size yet
-  $("title").textContent = $("devname").textContent = s ? s.definition.name : S.bt[0]?.name ?? (hasDongle() ? "Bàn phím 2.4G" : "Chưa có bàn phím");
-  $("devstate").textContent = s ? (s.demo ? "Giả lập" : "Đã kết nối") : S.bt.length ? "Bluetooth" : hasDongle() ? "2.4G" : "Thiết bị";
-  $("devdot").className = s ? (s.demo ? "demo" : "on") : S.bt.length || hasDongle() ? "on" : "";
+  $("title").textContent = $("devname").textContent = s ? s.definition.name : btMain()?.name ?? (hasDongle() ? "Bàn phím 2.4G" : "Chưa có bàn phím");
+  $("devstate").textContent = s ? (s.demo ? "Giả lập" : onAir() ? "2.4G" : "Đã kết nối") : btMain() ? "Bluetooth" : hasDongle() ? "2.4G" : "Thiết bị";
+  $("devdot").className = s ? (s.demo ? "demo" : "on") : btMain() || hasDongle() ? "on" : "";
   $("proto").textContent = s ? `VIA giao thức ${s.protocol}` : "";
   if (S.page === "devices") renderDevices();
   if (!s) renderEmpty();
@@ -764,6 +802,7 @@ function render() {
 document.querySelectorAll("[data-page]").forEach((b) => (b.onclick = () => go(b.dataset.page)));
 $("devcard").onclick = () => go("devices");
 $("save").onclick = save;
+$("resend").onclick = async () => { try { await invoke("resend"); await checkAir(); } catch (e) { toast(message(e), true); } };
 $("undo").onclick = undo;
 $("redo").onclick = redo;
 $("battery").onclick = () => { S.battery = null; renderBattery(); readBattery(); checkDevices(); };
@@ -788,9 +827,11 @@ document.addEventListener("keydown", (e) => {
   if (act) { e.preventDefault(); if (!S.busy) act(); }
 });
 
+invoke("app_version").then((v) => { $("version").textContent = v; }, () => {});
 render();
 await loadDefs();
 await checkDevices();
 render();
 setInterval(checkDevices, 3000);
+setInterval(checkAir, 500);
 setInterval(() => { if (S.battery?.status !== "unsupported") readBattery(); }, 60000);

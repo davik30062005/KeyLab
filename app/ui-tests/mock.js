@@ -1,4 +1,4 @@
-// Stand-in for the Tauri backend. /ui/index.html?s=live|vendor|dongle|bt|other[&zero=1]
+// Stand-in for the Tauri backend. /ui/index.html?s=live|vendor|dongle|air|bt|other[&zero=1]
 // window.__calls: [{cmd, args, ok}]   window.__kb: keyboard state   window.__errors: console/page errors
 // window.__failNext = true | "message" | { key, message }  -> the next (matching) set_value rejects
 (() => {
@@ -55,10 +55,10 @@
   });
 
   const wired = { live: [0x36b0, 0x3005, "RS 8"], vendor: [0x36b0, 0x3005, "RS 8"], other: [0x1234, 1, "Other TKL"] }[scenario];
-  const dongle = scenario.startsWith("dongle");
+  const dongle = /^(dongle|air)/.test(scenario);
   const usb = (defs) =>
     wired ? [{ id: "mock-usb", vid: wired[0], pid: wired[1], product: wired[2], definitionId: defs.find((d) => d.vid === wired[0] && d.pid === wired[1]).id }]
-    : dongle ? [{ id: "mock-dongle", vid: 0x36b0, pid: 0x3002, product: "RS 8 2.4G", definitionId: null }]
+    : dongle ? [{ id: "mock-dongle", vid: 0x36b0, pid: 0x3002, product: "RS 8 2.4G", wireless: true, definitionId: scenario === "air" ? defs[0].id : null }, ...(window.__cable ? [{ id: "mock-usb", vid: 0x36b0, pid: 0x3005, product: "RS 8", definitionId: defs[0].id }] : [])]
     : [];
 
   // values: what the keyboard shows now; saved: what survives unplugging
@@ -70,7 +70,7 @@
     const definition = copy(defs.find((d) => d.id === definitionId));
     if (!definition) throw "Không tìm thấy file JSON này trong app.";
     const isRs8 = definition.vid === 0x36b0 && definition.pid === 0x3005;
-    const live = isRs8 && (demo || scenario === "live");
+    const live = isRs8 && (demo || scenario === "live" || scenario === "air");
     const values = copy(START);
     if (live) {
       values[KEYS] = definition.keys.flatMap((_, i) => (demo || query.has("zero") ? [0, 0, 0] : [10 + i, 40, 200 - i]));
@@ -105,7 +105,8 @@
     connect(args, defs) {
       const device = usb(defs).find((d) => d.id === string(args, "deviceId"));
       if (!device) throw "Bàn phím đã bị rút ra.";
-      if (!wired) throw "Thiết bị trả lời không đúng giao thức VIA.";
+      if (!wired && scenario !== "air") throw "Thiết bị trả lời không đúng giao thức VIA.";
+      if (device.wireless) device.pid = 0x3005;
       return open(defs, device, string(args, "definitionId"), false);
     },
     connect_demo(args, defs) {
@@ -127,14 +128,18 @@
       kb.values[key] = copy(data);
       return null;
     },
-    save_values: () => { need(); kb.saved = copy(kb.values); return null; },
+    save_values: async () => { need(); while (window.__slowSave) await tick(); kb.saved = copy(kb.values); return null; },
     get_battery() {
       need();
       if (kb.demo) return { status: "ok", percent: 76, charging: false, source: "Mô phỏng" };
+      if (session.device.wireless) return { status: "unsupported", percent: null, charging: null, source: "2.4G" };
       if (kb.live) return { status: "ok", percent: kb.battery.percent, charging: kb.battery.power === 1, source: "Cáp USB" };
       return { status: "unsupported", percent: null, charging: null, source: "Cáp USB: không có phản hồi" };
     },
-    list_bluetooth: () => (scenario === "bt" ? [{ name: "RS 8-1", percent: 64 }] : []),
+    app_version: () => "9.8.7",
+    link_status: () => (session?.device.wireless ? window.__air ?? { pending: 0, error: null } : null),
+    resend: () => { need(); return null; },
+    list_bluetooth: () => (scenario === "bt" ? [{ name: "RS 8-1", percent: 64 }] : query.has("otherbt") ? [{ name: "K380", percent: 50 }] : []),
   };
 
   // A message round trip is asynchronous like the real thing, and is not slowed down in a background tab.

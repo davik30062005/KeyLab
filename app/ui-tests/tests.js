@@ -370,12 +370,50 @@ const TESTS = [
   }],
 
   ["2.4G dongle", "dongle", async (a, t) => {
+    t.ok("shows the version", await soon(() => a.d.getElementById("version").textContent === "9.8.7"));
     t.ok("says 2.4G gives no battery level", await soon(() => /2.4G không báo pin/.test(a.text), 4000));
     await a.press(a.d.getElementById("battery"));
     await sleep(3500); // past one device check
     t.ok("lists the keys that work without a cable", a.d.querySelectorAll(".fnkeys kbd").length === 12 && /Backspace/.test(a.d.querySelector(".fnkeys").textContent));
     t.ok("shows no percentage", !/\d\s*%/.test(a.text));
-    t.same("sends nothing to any device", (a.w.__calls || []).map((c) => c.cmd).filter((c) => !/^list_/.test(c)), []);
+    t.same("sends nothing to any device", (a.w.__calls || []).map((c) => c.cmd).filter((c) => !/^(list_|app_version)/.test(c)), []);
+  }],
+
+  ["Lights over 2.4G", "air", async (a, t) => {
+    t.ok("connects through the receiver", await soon(() => a.calls("connect").some((c) => c.ok && c.args.deviceId === "mock-dongle"), 4000));
+    const el = (id) => a.d.getElementById(id);
+    t.ok("says so", await soon(() => !el("air").hidden && /2\.4G/.test(el("subtitle").textContent)));
+    t.ok("no battery level", await soon(() => /2\.4G không báo pin/.test(a.text)));
+    t.same("shows every key", a.caps.length, COUNT);
+    await a.press(a.button(/^sóng cầu vồng/i));
+    await a.quiet();
+    t.ok("profiles are sent", a.calls("set_value").length > 0 && a.calls("set_value").every((c) => c.ok));
+    a.w.__air = { pending: 4, error: null };
+    t.ok("shows progress", await soon(() => /còn 4 gói/.test(el("airtext").textContent)));
+    a.w.__air = { pending: 0, error: "rút ra" };
+    t.ok("shows a failure", await soon(() => /rút ra/.test(el("airtext").textContent)));
+    a.w.__air = null;
+    a.w.__slowSave = true;
+    await a.press(el("save"));
+    const before = a.calls("set_value").length;
+    await a.press(a.button(/^xoáy cầu vồng/i));
+    t.ok("profiles work during a long save", await soon(() => a.calls("set_value").length > before));
+    a.w.__slowSave = false;
+    t.ok("the save ends, the new profile is unsaved", await soon(() => !el("save").disabled && /Lưu/.test(el("save").textContent) && !/Đang/.test(el("save").textContent), 4000));
+    await a.press(el("resend"));
+    t.ok("sends again", await soon(() => a.calls("resend").length === 1));
+    a.w.__cable = true;
+    await sleep(3500);
+    t.ok("moves to the cable", await soon(() => a.calls("connect").at(-1).args.deviceId === "mock-usb" && el("air").hidden, 5000));
+    t.ok("unsaved changes come along", await soon(() => !el("save").disabled));
+    await a.press(el("save"));
+    t.ok("and can be saved", await soon(() => el("save").disabled && a.calls("save_values").some((c) => c.ok)));
+    a.w.__cable = false;
+    t.ok("cable out: back to 2.4G", await soon(() => a.calls("connect").length === 3 && a.calls("connect").at(-1).args.deviceId === "mock-dongle", 8000));
+  }],
+
+  ["2.4G next to another Bluetooth keyboard", "air&otherbt=1", async (a, t) => {
+    t.ok("still connects", await soon(() => a.calls("connect").some((c) => c.ok), 4000));
   }],
 
   ["Bluetooth", "bt", async (a, t) => {
