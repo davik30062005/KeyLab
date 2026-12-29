@@ -1,4 +1,4 @@
-//! Lights over the RS8's 2.4G receiver (KeyLab firmware 3 or later).
+//! Lights over the RS8's 2.4G receiver or Bluetooth (KeyLab firmware 3 or later).
 //!
 //! The only thing a PC can send that way is the Num/Caps/Scroll light byte, so commands travel through it.
 //! Every change of the 3 bits is one symbol, d = (new - old - 1) mod 8: 0-3 are two data bits, high bits first;
@@ -15,9 +15,17 @@ use std::time::{Duration, Instant};
 pub const DONGLE: (u16, u16) = (0x36B0, 0x3002);
 /// First firmware version (info reply) that listens.
 pub const MIN_VERSION: u8 = 3;
+/// How long one light level is held, and the first one of a burst.
 /// The keyboard looks every 24 ms while data arrives, and every 120 ms otherwise.
-const SYMBOL: Duration = Duration::from_millis(40);
-const WAKE: Duration = Duration::from_millis(250);
+#[derive(Clone, Copy)]
+pub struct Pace { symbol: Duration, wake: Duration }
+const RECEIVER: Pace = Pace { symbol: Duration::from_millis(40), wake: Duration::from_millis(250) };
+/// Measured on the RS8: normally its Bluetooth sleeps up to 12 connection events, and levels closer than about 130 ms
+/// overwrite each other (170 ms: all arrive). With Windows' "throughput" parameters it never skips one (45 ms: all arrive).
+const BLUETOOTH: Pace = Pace { symbol: Duration::from_millis(50), wake: Duration::from_millis(350) };
+const BLUETOOTH_SLOW: Pace = Pace { symbol: Duration::from_millis(180), wake: Duration::from_millis(700) };
+/// How long the fast link is kept for the next change; it costs battery.
+const LINGER: Duration = Duration::from_secs(10);
 /// Below this pause the keyboard still looks fast.
 const AWAKE: Duration = Duration::from_millis(1000);
 const MAX_RUNS: usize = 11; // the keyboard takes 28 bytes a frame
@@ -32,6 +40,12 @@ pub struct State {
     /// The keyboard may not have got all of this: the app stopped, or sending failed, before the end.
     #[serde(default)]
     pub unsent: bool,
+    /// Something went to the 2.4G receiver, which accepts everything even when the keyboard is not listening.
+    #[serde(default)]
+    pub receiver: bool,
+    /// Channels with edits that were never saved on the keyboard.
+    #[serde(default)]
+    pub touched: BTreeSet<u8>,
 }
 
 /// Channels that hold light settings.
@@ -134,6 +148,8 @@ struct Queue {
     /// Last data sent or waiting for each value, so an unchanged one is not sent again.
     known: BTreeMap<Vec<u8>, Vec<u8>>,
     sending: bool,
+    /// Anything was ever given to send.
+    used: bool,
     closed: bool,
     /// Something was lost; stays until everything is sent again.
     error: Option<String>,
@@ -142,6 +158,7 @@ struct Queue {
 impl Queue {
     fn add(&mut self, r: &Report) {
         let (ch, id) = (r[1], r[2]);
+        self.used = true;
         match r[0] {
             0x09 => { self.again.saves.remove(&ch); self.first.saves.insert(ch); }
             0x07 if (ch, id) == (via::KEYLAB, 2) => {
@@ -187,7 +204,7 @@ impl Queue {
     fn pending(&self) -> usize { self.first.len() * 2 + self.again.len() + self.sending as usize }
 
     fn fail(&mut self, e: String) {
-        *self = Queue { closed: self.closed, error: Some(e), ..Default::default() };
+        *self = Queue { closed: self.closed, used: self.used, error: Some(e), ..Default::default() };
     }
 }
 
@@ -210,6 +227,7 @@ impl Sender {
     pub fn resend(&self, values: Vec<(Vec<u8>, Vec<u8>)>, pixels: &[Rgb], saves: Vec<u8>) {
         let mut q = self.lock();
         q.error = None;
+        q.used = true;
         for v in values {
             q.known.insert(v.0.clone(), v.1.clone());
             q.again.values.retain(|x| x.0 != v.0);
@@ -225,12 +243,14 @@ impl Sender {
         self.0 .1.notify_all();
     }
 
+    pub fn used(&self) -> bool { self.lock().used }
+
     /// Blocks until everything was sent.
     pub fn finish(&self) -> Result<(), String> {
         loop {
             let q = self.lock();
             if let Some(e) = &q.error { return Err(e.clone()); }
-            if q.closed { return Err("Đã ngắt kết nối 2.4G trước khi gửi xong.".into()); }
+            if q.closed { return Err("Đã ngắt kết nối trước khi gửi xong.".into()); }
             if q.pending() == 0 { return Ok(()); }
             drop(q);
             std::thread::sleep(Duration::from_millis(50));
@@ -244,6 +264,7 @@ impl Sender {
 
     fn run(&self, mut lights: impl Lights) {
         let mut level = 0;
+        let mut pace: Option<Pace> = None; // set while the link is held ready
         let mut last: Option<Instant> = None; // last symbol of the burst under way
         loop {
             let frame = {
@@ -262,20 +283,37 @@ impl Sender {
                         q = self.lock();
                         continue;
                     }
-                    q = self.0 .1.wait(q).unwrap_or_else(|e| e.into_inner());
+                    if pace.is_none() {
+                        q = self.0 .1.wait(q).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    let (after, timeout) = self.0 .1.wait_timeout(q, LINGER).unwrap_or_else(|e| e.into_inner());
+                    q = after;
+                    if timeout.timed_out() && q.pending() == 0 {
+                        pace = None;
+                        drop(q);
+                        lights.rest();
+                        q = self.lock();
+                    }
                 }
             };
+            let pace = *pace.get_or_insert_with(|| lights.ready());
+            if self.lock().closed { continue; } // getting ready takes a while
             let sent = (|| {
                 if last.is_none_or(|t| t.elapsed() > AWAKE) {
                     // A known level, held long enough to be seen at the slow pace.
                     level = (lights.locks() + 1) & 7;
                     lights.set(level)?;
-                    lights.wait(WAKE);
+                    let slice = Duration::from_millis(50);
+                    for _ in 0..pace.wake.as_millis() / slice.as_millis() {
+                        if self.lock().closed { last = Some(Instant::now()); return Ok(()); }
+                        lights.wait(slice);
+                    }
                 }
                 for l in symbols(&frame, &mut level) {
                     if self.lock().closed { break; }
                     lights.set(l)?;
-                    lights.wait(SYMBOL);
+                    lights.wait(pace.symbol);
                 }
                 Ok(())
             })();
@@ -298,7 +336,7 @@ pub struct Air { shadow: Fake, sender: Sender }
 
 impl Air {
     pub fn open(state: &State, keyboard: &str) -> Result<(Self, Sender), String> {
-        let lights = windows::Keyboard::open(keyboard)?;
+        let lights = desktop::Keyboard::open(keyboard)?;
         let sender = Sender::default();
         let worker = sender.clone();
         std::thread::spawn(move || worker.run(lights));
@@ -324,15 +362,19 @@ impl Transport for Air {
 
 /// The three lock lights: bit 0 Num, 1 Caps, 2 Scroll.
 trait Lights {
+    /// Called before the first of a series of frames, and `rest` after the last.
+    fn ready(&mut self) -> Pace { RECEIVER }
+    fn rest(&mut self) {}
     fn set(&mut self, level: u8) -> Result<(), String>;
     /// What they should show for the PC's lock keys.
     fn locks(&self) -> u8;
     fn wait(&self, t: Duration) { std::thread::sleep(t) }
 }
 
-mod windows {
+mod desktop {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
+    use windows::Devices::Bluetooth::{BluetoothLEDevice, BluetoothLEPreferredConnectionParameters, BluetoothLEPreferredConnectionParametersRequest};
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -352,35 +394,77 @@ mod windows {
     const IOCTL_KEYBOARD_SET_INDICATORS: u32 = 0x000B_0008;
     const KEYBOARD_INTERFACE: &str = "{884b96c3-56ef-11d1-bc8c-00a0c91405dd}";
 
-    pub struct Keyboard(*mut c_void);
+    pub struct Keyboard { handle: *mut c_void, bluetooth: Option<Bluetooth> }
+
+    /// The keyboard's Bluetooth connection, and the wish for a fast one while it is held.
+    struct Bluetooth { address: u64, fast: Option<BluetoothLEPreferredConnectionParametersRequest>, }
+
+    impl Bluetooth {
+        fn speed_up(&mut self) -> windows::core::Result<bool> {
+            let device = BluetoothLEDevice::FromBluetoothAddressAsync(self.address)?.join()?;
+            let wish = BluetoothLEPreferredConnectionParameters::ThroughputOptimized()?; // Windows 11
+            self.fast = Some(device.RequestPreferredConnectionParameters(&wish)?);
+            for _ in 0..30 {
+                let now = device.GetConnectionParameters()?;
+                // 1.25 ms units; 0 = not connected
+                if now.ConnectionLatency()? == 0 && (1..=16).contains(&now.ConnectionInterval()?) {
+                    return Ok(true);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(false)
+        }
+        fn slow_down(&mut self) {
+            if let Some(r) = self.fast.take() { let _ = r.Close(); }
+        }
+    }
+
+    /// `...}_0123456789ab&col01#...` in the path of a Bluetooth keyboard.
+    pub fn address(path: &str) -> Option<u64> {
+        let hex = path.split_once("}_")?.1.get(..12)?;
+        u64::from_str_radix(hex, 16).ok()
+    }
+
     unsafe impl Send for Keyboard {} // a kernel handle works from any thread
 
     impl Keyboard {
         /// `hid_path`: the HID path of the keyboard; Windows' keyboard driver has the same one with another interface id.
         pub fn open(hid_path: &str) -> Result<Self, String> {
-            let base = hid_path.rfind("#{").map(|i| &hid_path[..=i]).ok_or("Đường dẫn đầu thu 2.4G không hợp lệ.")?;
+            let base = hid_path.rfind("#{").map(|i| &hid_path[..=i]).ok_or("Đường dẫn bàn phím không hợp lệ.")?;
             let wide: Vec<u16> = format!("{base}{KEYBOARD_INTERFACE}").encode_utf16().chain([0]).collect();
             let h = unsafe { CreateFileW(wide.as_ptr(), 0, 3, null(), 3, 0, null_mut()) };
             if h as isize == -1 {
-                return Err(format!("Không mở được đầu thu 2.4G (mã {}).", unsafe { GetLastError() }));
+                return Err(format!("Không mở được đường gửi không dây (mã {}).", unsafe { GetLastError() }));
             }
-            Ok(Keyboard(h))
+            Ok(Keyboard { handle: h, bluetooth: address(hid_path).map(|address| Bluetooth { address, fast: None }) })
         }
     }
 
     impl Drop for Keyboard {
-        fn drop(&mut self) { unsafe { CloseHandle(self.0); } }
+        fn drop(&mut self) {
+            use super::Lights;
+            self.rest();
+            unsafe { CloseHandle(self.handle); } }
     }
 
     impl super::Lights for Keyboard {
+        fn ready(&mut self) -> super::Pace {
+            match &mut self.bluetooth {
+                None => super::RECEIVER,
+                Some(b) => if b.speed_up().unwrap_or(false) { super::BLUETOOTH } else { b.slow_down(); super::BLUETOOTH_SLOW },
+            }
+        }
+        fn rest(&mut self) {
+            if let Some(b) = &mut self.bluetooth { b.slow_down() }
+        }
         fn set(&mut self, level: u8) -> Result<(), String> {
             // Windows' order is Scroll, Num, Caps.
             let flags = (level & 3) << 1 | level >> 2;
             let input = [0u8, 0, flags, 0];
             let mut got = 0;
-            let ok = unsafe { DeviceIoControl(self.0, IOCTL_KEYBOARD_SET_INDICATORS, input.as_ptr().cast(), 4, null_mut(), 0, &mut got, null_mut()) };
+            let ok = unsafe { DeviceIoControl(self.handle, IOCTL_KEYBOARD_SET_INDICATORS, input.as_ptr().cast(), 4, null_mut(), 0, &mut got, null_mut()) };
             if ok == 0 {
-                return Err(format!("Không gửi được qua đầu thu 2.4G (mã {}).", unsafe { GetLastError() }));
+                return Err(format!("Không gửi được tới bàn phím (mã {}).", unsafe { GetLastError() }));
             }
             Ok(())
         }
@@ -522,6 +606,13 @@ mod tests {
             let want = [vec![3, 1, 9], vec![0x10, 5, 0, 0, 1, 0, 87]];
             assert_eq!(frames, [&want[..], &want[..], &[vec![3], vec![3]]].concat());
         }
+    }
+
+    #[test]
+    fn bluetooth_address_in_a_path() {
+        let id = r"\\?\HID#{00001812-0000-1000-8000-00805F9B34FB}_0123456789AB&COL01#D&3A2CF4E3&0&0000#{}";
+        assert_eq!(desktop::address(id), Some(0x0123_4567_89AB));
+        assert_eq!(desktop::address(r"\\?\HID#VID_36B0&PID_3002&MI_00#9&26e004ca&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}\KBD"), None);
     }
 
     #[test]

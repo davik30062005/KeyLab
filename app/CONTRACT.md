@@ -68,3 +68,6 @@ Device gains `wireless: bool`; `definitionId` of the receiver is null until that
 link_status() -> { pending: number, error: string|null } | null      frames still to send
 resend()      -> null                                                 sends every value and colour again, and saves the channels without unsaved edits
 save_values() waits until everything was sent. get_battery() is "unsupported".
+Bluetooth works the same way: Device { id: "bluetooth", bluetooth: true, wireless: true }, found by its name. The battery comes from list_bluetooth.
+Session.unsaved: string[] = keys whose edits were never saved before a connection without a cable was lost.
+Its link is made fast (Windows 11) only while sending.

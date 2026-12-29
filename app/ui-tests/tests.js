@@ -412,6 +412,28 @@ const TESTS = [
     t.ok("cable out: back to 2.4G", await soon(() => a.calls("connect").length === 3 && a.calls("connect").at(-1).args.deviceId === "mock-dongle", 8000));
   }],
 
+  ["Lights over Bluetooth", "airbt", async (a, t) => {
+    const el = (id) => a.d.getElementById(id), last = () => a.calls("connect").at(-1)?.args.deviceId;
+    t.ok("connects over Bluetooth, not the receiver", await soon(() => last() === "bluetooth" && a.calls("connect").length === 1, 4000));
+    t.ok("says so", await soon(() => !el("air").hidden && /Bluetooth/.test(el("airtext").textContent) && /qua Bluetooth/.test(el("subtitle").textContent)));
+    t.ok("shows the battery", await soon(() => /64%/.test(el("batmain").textContent)));
+    await a.press(a.button(/^sóng cầu vồng/i));
+    await a.quiet();
+    t.ok("profiles are sent", a.calls("set_value").length > 0 && a.calls("set_value").every((c) => c.ok));
+    await sleep(3500);
+    t.same("stays connected", a.calls("connect").length, 1);
+    await a.press([...a.d.querySelectorAll("[data-page=devices]")][0]);
+    t.ok("listed as connected", /Đang kết nối/.test(el("devices").textContent) && /Ngắt kết nối/.test(el("devices").textContent));
+    a.w.__btOff = true;
+    t.ok("Bluetooth gone: goes to the receiver", await soon(() => last() === "mock-dongle", 8000));
+    a.w.__btOff = false;
+    a.w.__unsaved = true;
+    t.ok("Bluetooth back: returns", await soon(() => last() === "bluetooth", 8000));
+    t.ok("edits from before are still unsaved", await soon(() => !el("save").disabled));
+    await a.press(el("save"));
+    t.ok("and can be saved", await soon(() => el("save").disabled && a.calls("save_values").at(-1)?.ok));
+  }],
+
   ["2.4G next to another Bluetooth keyboard", "air&otherbt=1", async (a, t) => {
     t.ok("still connects", await soon(() => a.calls("connect").some((c) => c.ok), 4000));
   }],

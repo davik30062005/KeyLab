@@ -43,8 +43,9 @@ struct Device {
     pid: u16,
     product: String,
     definition_id: Option<String>,
-    /// The 2.4G receiver: lights can be sent, nothing can be read.
+    /// The 2.4G receiver or Bluetooth: lights can be sent, nothing can be read.
     wireless: bool,
+    bluetooth: bool,
 }
 
 #[derive(Serialize)]
@@ -67,6 +68,8 @@ struct Session {
     unavailable: Vec<String>,
     #[serde(rename = "keyLeds")]
     key_leds: Vec<Option<u8>>,
+    /// Keys with edits from an earlier session that were never saved on the keyboard.
+    unsaved: Vec<String>,
 }
 
 struct Active {
@@ -84,6 +87,7 @@ struct Active {
     state_changed: bool,
     /// Set when changes go through the 2.4G receiver.
     air: Option<Sender>,
+    bluetooth: bool,
 }
 
 struct Pixels {
@@ -107,6 +111,14 @@ impl Active {
         let path = c.path.clone();
         self.know(&path, data);
         Ok(())
+    }
+
+    /// Carries on from an earlier session without a cable.
+    fn resume(&mut self, before: &Known) {
+        self.touched = before.touched.clone();
+        if let Some(s) = &mut self.state { s.receiver = before.receiver && !self.bluetooth }
+        // Bluetooth proves that the keyboard is there. The receiver may have been talking to nobody.
+        if before.unsent || (self.bluetooth && before.receiver) { self.resend() }
     }
 
     /// Everything again without a cable. Unsaved edits stay unsaved; what counts as saved is saved again.
@@ -196,8 +208,11 @@ fn known(app: &AppHandle) -> Option<Known> {
 
 fn keep(app: &AppHandle, a: &mut Active) {
     let unsent = a.air.as_ref().map(Sender::status).is_some_and(|s| s.pending > 0 || s.error.is_some());
-    if let Some(s) = a.state.as_mut().filter(|s| s.unsent != unsent) {
+    let receiver = !a.bluetooth && a.air.as_ref().is_some_and(Sender::used);
+    if let Some(s) = a.state.as_mut().filter(|s| s.unsent != unsent || s.touched != a.touched || (receiver && !s.receiver)) {
         s.unsent = unsent;
+        s.touched = a.touched.clone();
+        s.receiver |= receiver;
         a.state_changed = true;
     }
     if !a.state_changed || a.demo { return }
@@ -257,6 +272,9 @@ fn idle_menu(path: Vec<u8>) -> Node {
     Node { label: "Tiết kiệm pin".into(), show_if: None, body: Body::Group { children: vec![list] } }
 }
 
+/// Device id of the RS8 over Bluetooth.
+const BLUETOOTH: &str = "bluetooth";
+
 fn device_id(path: &str) -> String { path.to_string() }
 
 fn scan(app: &AppHandle) -> Result<(HidApi, Vec<Device>), String> {
@@ -272,7 +290,7 @@ fn scan(app: &AppHandle) -> Result<(HidApi, Vec<Device>), String> {
             let wireless = (vid, pid) == link::DONGLE;
             if wireless {
                 let product = d.product_string().unwrap_or("").trim().to_string();
-                return Device { id: device_id(&d.path().to_string_lossy()), vid, pid, product, definition_id: rs8.clone(), wireless };
+                return Device { id: device_id(&d.path().to_string_lossy()), vid, pid, product, definition_id: rs8.clone(), wireless, bluetooth: false };
             }
             Device {
                 id: device_id(&d.path().to_string_lossy()),
@@ -280,8 +298,12 @@ fn scan(app: &AppHandle) -> Result<(HidApi, Vec<Device>), String> {
                 product: d.product_string().unwrap_or("").trim().to_string(),
                 definition_id: picked.or_else(|| defs.iter().find(|x| x.vid == vid && x.pid == pid).map(|x| x.id.clone())),
                 wireless,
+                bluetooth: false,
             }
         })
+        .chain(battery::wireless().into_iter().filter(battery::Wireless::is_rs8).take(1).map(|k| Device {
+            id: BLUETOOTH.into(), vid: RS8_ID.0, pid: RS8_ID.1, product: k.name, definition_id: rs8.clone(), wireless: true, bluetooth: true,
+        }))
         .collect();
     Ok((api, list))
 }
@@ -360,12 +382,14 @@ fn start(mut via: Via, device: Device, mut def: Definition, demo: bool) -> Resul
                 pixels: leds,
                 idle: values.get(IDLE).map_or(30, |v| v[0]),
                 unsent: false,
+                receiver: false,
+                touched: BTreeSet::new(),
             });
         }
         pixels = Some(Pixels { leds: key_leds.clone(), sent });
     }
-    let active = Active { via, demo, vid: device.vid, pid: device.pid, controls, touched: BTreeSet::new(), pixels, state_changed: state.is_some(), state, air: None };
-    Ok((active, Session { demo, device, definition: def, protocol, legends, values, unavailable, key_leds }))
+    let active = Active { via, demo, vid: device.vid, pid: device.pid, controls, touched: BTreeSet::new(), pixels, state_changed: state.is_some(), state, air: None, bluetooth: false };
+    Ok((active, Session { demo, device, definition: def, protocol, legends, values, unavailable, key_leds, unsaved: vec![] }))
 }
 
 fn fake(def: &Definition) -> Result<Fake, String> {
@@ -442,15 +466,25 @@ fn connect(app: AppHandle, state: State<'_, App>, device_id: String, definition_
     let mut device = devices.into_iter().find(|d| d.id == device_id).ok_or("Bàn phím đã bị rút ra.")?;
     device.definition_id = Some(definition_id.clone());
     if device.wireless {
-        let state = known(&app).ok_or("Hãy cắm cáp USB một lần để KeyLab đọc đèn của bàn phím, sau đó mới chỉnh được qua 2.4G.")?;
-        let keys = api.device_list()
-            .find(|d| (d.vendor_id(), d.product_id()) == link::DONGLE && d.interface_number() == 0 && (d.usage_page(), d.usage()) == (1, 6))
-            .ok_or("Không tìm thấy phần bàn phím của đầu thu 2.4G.")?;
-        let (air, sender) = Air::open(&state, &keys.path().to_string_lossy())?;
+        let state = known(&app).ok_or("Hãy cắm cáp USB một lần để KeyLab đọc đèn của bàn phím, sau đó mới chỉnh được khi không dây.")?;
+        let path = if device.bluetooth {
+            let k = battery::wireless().into_iter().find(battery::Wireless::is_rs8).ok_or("Bàn phím đã ngắt Bluetooth.")?;
+            k.path
+        } else {
+            let keys = api.device_list()
+                .find(|d| (d.vendor_id(), d.product_id()) == link::DONGLE && d.interface_number() == 0 && (d.usage_page(), d.usage()) == (1, 6))
+                .ok_or("Không tìm thấy phần bàn phím của đầu thu 2.4G.")?;
+            keys.path().to_string_lossy().into_owned()
+        };
+        let (air, sender) = Air::open(&state, &path)?;
+        let bluetooth = device.bluetooth;
         let keyboard = Device { vid: RS8_ID.0, pid: RS8_ID.1, ..device };
-        let (mut active, session) = start(Via::new(Box::new(air)), keyboard, def, false)?;
+        let (mut active, mut session) = start(Via::new(Box::new(air)), keyboard, def, false)?;
         active.air = Some(sender);
-        if state.unsent { active.resend() }
+        active.bluetooth = bluetooth;
+        active.resume(&state);
+        session.unsaved = active.controls.iter().filter(|(_, c)| state.touched.contains(&c.path[0])).map(|(k, _)| k.clone()).collect();
+        if state.touched.contains(&via::KEYLAB) { session.unsaved.push(KEY_COLORS.into()) }
         *slot = Some(active);
         return Ok(session);
     }
@@ -470,7 +504,7 @@ fn connect(app: AppHandle, state: State<'_, App>, device_id: String, definition_
 #[tauri::command(async)]
 fn connect_demo(app: AppHandle, state: State<'_, App>, definition_id: String) -> Result<Session, String> {
     let def = find_definition(&app, &definition_id)?;
-    let device = Device { id: "demo".into(), vid: def.vid, pid: def.pid, product: def.name.clone(), definition_id: Some(definition_id), wireless: false };
+    let device = Device { id: "demo".into(), vid: def.vid, pid: def.pid, product: def.name.clone(), definition_id: Some(definition_id), wireless: false, bluetooth: false };
     let (active, session) = start(Via::new(Box::new(fake(&def)?)), device, def, true)?;
     *lock(&state.active) = Some(active);
     Ok(session)
@@ -602,7 +636,7 @@ mod tests {
 
     fn session(id: (u16, u16), live: bool, left: usize) -> (Active, Session, Log) {
         let def = definition::parse(RS8, true).unwrap();
-        let device = Device { id: "demo".into(), vid: id.0, pid: id.1, product: String::new(), definition_id: None, wireless: false };
+        let device = Device { id: "demo".into(), vid: id.0, pid: id.1, product: String::new(), definition_id: None, wireless: false, bluetooth: false };
         let mut fake = fake(&def).unwrap();
         if !live {
             fake.pixels = None;
@@ -666,7 +700,7 @@ mod tests {
     #[test]
     fn older_keylab_firmware_has_no_idle_time() {
         let def = definition::parse(RS8, true).unwrap();
-        let device = Device { id: "demo".into(), vid: RS8_ID.0, pid: RS8_ID.1, product: String::new(), definition_id: None, wireless: false };
+        let device = Device { id: "demo".into(), vid: RS8_ID.0, pid: RS8_ID.1, product: String::new(), definition_id: None, wireless: false, bluetooth: false };
         let mut fake = fake(&def).unwrap();
         fake.idle = None;
         let (mut a, s) = start(Via::new(Box::new(fake)), device, def, false).unwrap();
@@ -685,7 +719,7 @@ mod tests {
         let text = serde_json::to_string(a.state.as_ref().unwrap()).unwrap();
         let again: Known = serde_json::from_str(&text).unwrap();
         assert!(again.usable());
-        let device = Device { id: "x".into(), vid: RS8_ID.0, pid: RS8_ID.1, product: String::new(), definition_id: None, wireless: true };
+        let device = Device { id: "x".into(), vid: RS8_ID.0, pid: RS8_ID.1, product: String::new(), definition_id: None, wireless: true, bluetooth: false };
         let (_, t) = start(Via::new(Box::new(again.fake())), device, definition::parse(RS8, true).unwrap(), false).unwrap();
         let mut want = s.values.clone();
         want.insert("id_qmk_rgb_matrix_brightness".into(), vec![77]);
@@ -693,6 +727,21 @@ mod tests {
         want.insert(IDLE.into(), vec![10]);
         want.insert(KEY_COLORS.into(), paint(&s, |l| [l, 1, 2]));
         assert_eq!((t.values, t.legends), (want, s.legends));
+    }
+
+    #[test]
+    fn carries_on_without_a_cable() {
+        // (sent to the receiver, unsent, now on Bluetooth) -> everything is sent again
+        for (receiver, unsent, bluetooth, again) in [(false, false, true, false), (true, false, true, true), (true, false, false, false), (false, true, false, true)] {
+            let (mut a, ..) = session(RS8_ID, true, 99);
+            let before = Known { receiver, unsent, touched: [3].into(), ..Default::default() };
+            a.air = Some(Sender::default());
+            a.bluetooth = bluetooth;
+            a.resume(&before);
+            assert_eq!(a.air.as_ref().unwrap().used(), again);
+            assert_eq!(a.touched, before.touched);
+            assert_eq!(a.state.unwrap().receiver, receiver && !bluetooth);
+        }
     }
 
     #[test]

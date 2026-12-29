@@ -32,6 +32,13 @@ impl Battery {
 pub struct Wireless {
     pub name: String,
     pub percent: Option<u8>,
+    /// Path of its first keyboard interface, for the lock lights. Holds the Bluetooth address: not for the UI.
+    #[serde(skip)]
+    pub path: String,
+}
+
+impl Wireless {
+    pub fn is_rs8(&self) -> bool { self.name.to_ascii_lowercase().replace(' ', "").starts_with("rs8") }
 }
 
 /// Bluetooth keyboards connected right now. They cannot be matched by VID/PID: the RS8, for one, does not expose them.
@@ -230,7 +237,9 @@ mod bluetooth {
     pub fn keyboards() -> Vec<super::Wireless> {
         let mut seen = vec![];
         let mut out = vec![];
-        for id in hid_ids().iter().filter(|id| !id.to_ascii_uppercase().starts_with(r"HID\VID_")) {
+        let mut ids = hid_ids();
+        ids.sort(); // the interface with the lock lights comes first
+        for id in ids.iter().filter(|id| !id.to_ascii_uppercase().starts_with(r"HID\VID_")) {
             let wide: Vec<u16> = id.encode_utf16().chain([0]).collect();
             let mut node = 0u32;
             // SAFETY: `wide` is NUL terminated.
@@ -251,6 +260,7 @@ mod bluetooth {
                         out.push(super::Wireless {
                             name: text(node, &FRIENDLY_NAME).unwrap_or_else(|| "Bàn phím Bluetooth".into()),
                             percent: byte(node, &BATTERY).filter(|p| *p <= 100),
+                            path: format!(r"\\?\{}#{{}}", id.replace('\\', "#")),
                         });
                     }
                     break;
